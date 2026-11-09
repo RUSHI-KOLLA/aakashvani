@@ -723,10 +723,17 @@ class SyncController {
     this._asrFailures = 0;        // consecutive activation failures → backoff
     this._asrSeq = 0;             // monotonic ASR transcript id
 
-    // C3: LRU cache for translation + TTS
+    // C3: LRU cache for translation + TTS (in-memory, hydrated from IndexedDB)
     this._translationCache = new Map();
     this._ttsCache = new Map();
     this._cacheMax = 20;  // Reduced from 50: base64 audio ~100KB each, 20 = ~2MB vs 5MB
+
+    // Persistent IndexedDB caches (survive extension reload)
+    this._persistentTranslationCache = new PersistentCache('translation', this._cacheMax);
+    this._persistentTtsCache = new PersistentCache('tts', this._cacheMax);
+
+    // Initialize persistent caches and hydrate memory maps
+    this._initPromise = this._initializePersistentCaches();
 
     chrome.storage.local.get(['ducking', 'mode', 'ttsBackend', 'apiKey', 'asrFallback'], (s) => {
       this.settings = { ...this.settings, ...s };
@@ -884,6 +891,9 @@ class SyncController {
         this._checkpointBuffer = [];
         this._translationCache.clear();
         this._ttsCache.clear();
+        // Clear persistent caches as well
+        this._persistentTranslationCache?.clear?.();
+        this._persistentTtsCache?.clear?.();
       }
       if (ch.apiKey) {
         // C7: API key change — persist latest value so Sarvam TTS requests
@@ -931,6 +941,21 @@ class SyncController {
         this._finalizeStreamingTts(msg);
       }
     });
+  }
+
+  // Initialize persistent IndexedDB caches and hydrate in-memory maps.
+  // Called automatically from constructor; await this._initPromise before
+  // relying on cache persistence (e.g., in pumpPipeline).
+  async _initializePersistentCaches() {
+    try {
+      await this._persistentTranslationCache.init();
+      await this._persistentTtsCache.init();
+      await this._persistentTranslationCache.hydrate(this._translationCache);
+      await this._persistentTtsCache.hydrate(this._ttsCache);
+      console.log('[AakashVani] Persistent caches initialized and hydrated');
+    } catch (e) {
+      console.warn('[AakashVani] Persistent cache initialization failed, operating in-memory only:', e.message);
+    }
   }
 
   attach(videoEl) {
@@ -1350,6 +1375,8 @@ class SyncController {
         this._resourceStats.cacheEvictions++;
       }
       this._translationCache.set(cacheKey, translated);
+      // Persist to IndexedDB
+      await this._persistentTranslationCache.set(cacheKey, translated);
     }
 
     if (genAtStart !== undefined && genAtStart !== this._generation) return null;
@@ -1411,6 +1438,8 @@ class SyncController {
         this._resourceStats.cacheEvictions++;
       }
       this._ttsCache.set(ttsCacheKey, audioBase64);
+      // Persist to IndexedDB
+      await this._persistentTtsCache.set(ttsCacheKey, audioBase64);
     }
 
     // Lifecycle: synthesizing → queued
@@ -1605,6 +1634,9 @@ class SyncController {
     this._checkpointBuffer = [];
     this._translationCache.clear();
     this._ttsCache.clear();
+    // Clear persistent caches as well
+    this._persistentTranslationCache?.clear?.();
+    this._persistentTtsCache?.clear?.();
     if (this._cleanupTimer) { clearInterval(this._cleanupTimer); this._cleanupTimer = null; }
     this.playing = false;
     this.duck(false);
