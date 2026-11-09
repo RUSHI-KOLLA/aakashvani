@@ -19,6 +19,8 @@ class TimelineScheduler {
     this.duckLevel = 1;
     this._prevVolume = null;
     this._generation = 0;
+    this.cacheWindowS = 30;
+    this.latePolicy = 'drop';
     // Monotonic sequence number assigned to each segment added to this scheduler.
     this._segmentSeq = 0;
     // Structured per-segment lifecycle log (for observability / regression).
@@ -96,16 +98,15 @@ class TimelineScheduler {
   }
 
   // Invalidate all segments from previous generations (Research #6)
-  // Task 3: Preserve segments within CACHE_WINDOW_S (30s) for short rewinds
+  // Task 3: Preserve segments within cacheWindowS for short rewinds
   invalidateStaleGenerations(currentGeneration, preserveCacheWindow = false) {
-    const CACHE_WINDOW_S = 30; // configurable constant
     let invalidated = 0;
     for (const seg of this.segments) {
       // Only discard segments from old generations if:
       // 1. segment is not completed/discarded
       // 2. AND (segment is beyond cache window OR segment is still being processed)
       //    Cache window preservation ONLY applies when preserveCacheWindow=true (backward seeks)
-      const beyondCacheWindow = seg.targetStart < this.video.currentTime - CACHE_WINDOW_S;
+      const beyondCacheWindow = seg.targetStart < this.video.currentTime - this.cacheWindowS;
       const stillProcessing = seg.state === 'translating' || seg.state === 'synthesizing';
       const shouldDiscard = beyondCacheWindow || stillProcessing || !preserveCacheWindow;
       
@@ -673,7 +674,16 @@ class TimelineScheduler {
 
 class SyncController {
   constructor() {
-    this.settings = { ducking: 1, mode: 'auto', ttsBackend: 'piper', asrFallback: false };
+    this.settings = { 
+    ducking: 1, 
+    mode: 'auto', 
+    ttsBackend: 'piper', 
+    asrFallback: false,
+    cacheWindowS: 30,
+    latePolicy: 'drop',
+    maxCacheEntries: 20,
+    persistentCache: true,
+  };
     this.queue = [];
     this.inflight = [];
     this.playing = false;
@@ -752,10 +762,13 @@ class SyncController {
     // Initialize persistent caches and hydrate memory maps
     this._initPromise = this._initializePersistentCaches();
 
-    chrome.storage.local.get(['ducking', 'mode', 'ttsBackend', 'apiKey', 'asrFallback'], (s) => {
+    chrome.storage.local.get(['ducking', 'mode', 'ttsBackend', 'apiKey', 'asrFallback', 'cacheWindowS', 'latePolicy', 'maxCacheEntries', 'persistentCache'], (s) => {
       this.settings = { ...this.settings, ...s };
       this.settings.asrFallback = !!this.settings.asrFallback;
+      this.settings.persistentCache = this.settings.persistentCache !== false;
       this.scheduler.duckLevel = this.settings.ducking ?? 1;
+      this.scheduler.cacheWindowS = this.settings.cacheWindowS ?? 30;
+      this.scheduler.latePolicy = this.settings.latePolicy ?? 'drop';
     });
 
     // Phase 2: TranscriptController for revision-aware caption pipeline
@@ -946,6 +959,31 @@ class SyncController {
         if (prev === true && this.settings.asrFallback === false && this._asrActive) {
           this._deactivateAsr('setting-disabled');
         }
+      }
+      if (ch.cacheWindowS !== undefined) {
+        this.settings.cacheWindowS = Math.max(0, Math.min(300, ch.cacheWindowS.newValue | 0));
+        this.scheduler.cacheWindowS = this.settings.cacheWindowS;
+        console.log(`[AakashVani] Cache window set to ${this.settings.cacheWindowS}s`);
+      }
+      if (ch.latePolicy !== undefined) {
+        const validPolicies = ['drop', 'play', 'compress', 'reschedule'];
+        const policy = ch.latePolicy.newValue;
+        if (validPolicies.includes(policy)) {
+          this.settings.latePolicy = policy;
+          this.scheduler.latePolicy = policy;
+          console.log(`[AakashVani] Late policy set to ${policy}`);
+        }
+      }
+      if (ch.maxCacheEntries !== undefined) {
+        this.settings.maxCacheEntries = Math.max(5, Math.min(200, ch.maxCacheEntries.newValue | 0));
+        this._cacheMax = this.settings.maxCacheEntries;
+        this._persistentTranslationCache.maxEntries = this._cacheMax;
+        this._persistentTtsCache.maxEntries = this._cacheMax;
+        console.log(`[AakashVani] Max cache entries set to ${this.settings.maxCacheEntries}`);
+      }
+      if (ch.persistentCache !== undefined) {
+        this.settings.persistentCache = !!ch.persistentCache.newValue;
+        console.log(`[AakashVani] Persistent cache ${this.settings.persistentCache ? 'enabled' : 'disabled'}`);
       }
     });
 

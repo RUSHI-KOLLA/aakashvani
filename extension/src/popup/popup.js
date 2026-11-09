@@ -18,6 +18,11 @@ const els = {
   ducking: $('ducking'),
   volVal: $('vol-val'),
   engineUrl: $('engine-url'),
+  cacheWindow: $('cache-window'),
+  cacheWindowVal: $('cache-window-val'),
+  latePolicy: $('late-policy'),
+  maxCacheEntries: $('max-cache-entries'),
+  persistentCache: $('persistent-cache'),
 };
 
 const DEFAULTS = {
@@ -29,6 +34,10 @@ const DEFAULTS = {
   asrFallback: false,
   ducking: 10,
   engineUrl: 'http://127.0.0.1:8000',
+  cacheWindow: 30,
+  latePolicy: 'drop',
+  maxCacheEntries: 20,
+  persistentCache: true,
 };
 
 function setStatus(kind, text) {
@@ -115,6 +124,11 @@ async function loadSettings() {
   els.ducking.value = settings.ducking;
   els.volVal.textContent = `${settings.ducking}%`;
   els.engineUrl.value = settings.engineUrl;
+  els.cacheWindow.value = settings.cacheWindow;
+  els.cacheWindowVal.textContent = `${settings.cacheWindow}s`;
+  els.latePolicy.value = settings.latePolicy;
+  els.maxCacheEntries.value = settings.maxCacheEntries;
+  els.persistentCache.checked = settings.persistentCache;
   if (saved.authError) showWarning(saved.authError);
   checkTtsConfig();
 }
@@ -164,6 +178,13 @@ function bindEvents() {
     els.volVal.textContent = `${els.ducking.value}%`;
     saveSetting('ducking', Number(els.ducking.value));
   });
+  els.cacheWindow.addEventListener('input', () => {
+    els.cacheWindowVal.textContent = `${els.cacheWindow.value}s`;
+    saveSetting('cacheWindow', Number(els.cacheWindow.value));
+  });
+  els.latePolicy.addEventListener('change', () => saveSetting('latePolicy', els.latePolicy.value));
+  els.maxCacheEntries.addEventListener('change', () => saveSetting('maxCacheEntries', Number(els.maxCacheEntries.value)));
+  els.persistentCache.addEventListener('change', () => saveSetting('persistentCache', els.persistentCache.checked));
   function isValidEngineUrl(v) {
     try { const u = new URL(v); return u.protocol === 'http:' || u.protocol === 'https:'; } catch { return false; }
   }
