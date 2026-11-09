@@ -613,6 +613,10 @@
 
     const seekedHandler = () => {
       const delta = Math.abs(v.currentTime - _lastSeekTime);
+      const seekDirection = v.currentTime > _lastSeekTime ? 'forward' : 'backward';
+      const seekDistance = Math.abs(v.currentTime - _lastSeekTime);
+      const seekFrom = _lastSeekTime;
+      const seekTo = v.currentTime;
       _lastSeekTime = v.currentTime;
 
       if (delta < 0.5) {
@@ -621,7 +625,10 @@
       }
       console.log(`[AakashVani] seek detected (${delta.toFixed(2)}s) — flushing`);
       resetCaptionState(false);
-      controller.flush();
+      // Preserve cache for backward seeks within 30s (short rewinds)
+      const preserveCache = seekDirection === 'backward' && seekDistance <= 30;
+      controller.flush(preserveCache);
+      controller.recordSeek?.({ direction: seekDirection, distance: seekDistance, from: seekFrom, to: seekTo });
     };
     const pauseHandler = () => controller.pauseDubbed?.();
     const playHandler = () => controller.resumeDubbed?.();

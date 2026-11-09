@@ -96,26 +96,37 @@ class TimelineScheduler {
   }
 
   // Invalidate all segments from previous generations (Research #6)
-  invalidateStaleGenerations(currentGeneration) {
+  // Task 3: Preserve segments within CACHE_WINDOW_S (30s) for short rewinds
+  invalidateStaleGenerations(currentGeneration, preserveCacheWindow = false) {
+    const CACHE_WINDOW_S = 30; // configurable constant
     let invalidated = 0;
     for (const seg of this.segments) {
-      // Discard ALL non-completed segments from old generations
-      // (translating, synthesizing, queued, ready, playing)
-      if (seg.generation < currentGeneration && seg.state !== 'completed' && seg.state !== 'discarded') {
+      // Only discard segments from old generations if:
+      // 1. segment is not completed/discarded
+      // 2. AND (segment is beyond cache window OR segment is still being processed)
+      //    Cache window preservation ONLY applies when preserveCacheWindow=true (backward seeks)
+      const beyondCacheWindow = seg.targetStart < this.video.currentTime - CACHE_WINDOW_S;
+      const stillProcessing = seg.state === 'translating' || seg.state === 'synthesizing';
+      const shouldDiscard = beyondCacheWindow || stillProcessing || !preserveCacheWindow;
+      
+      if (seg.generation < currentGeneration && 
+          seg.state !== 'completed' && 
+          seg.state !== 'discarded' &&
+          shouldDiscard) {
         seg.state = 'discarded';
         this._cleanupSegment(seg);
         this._segmentMetrics.segmentsDiscarded++;
         this.logSegment(seg.id, 'discarded', {
           sequence_number: seg.sequenceNumber,
           generation: seg.generation,
-          drop_reason: 'stale-generation',
+          drop_reason: beyondCacheWindow ? 'stale-generation-beyond-cache' : (stillProcessing ? 'stale-generation-processing' : 'stale-generation-flush'),
           caption_text: (seg.caption.text || '').slice(0, 120),
         });
         invalidated++;
       }
     }
     if (invalidated > 0) {
-      console.log(`[AakashVani] invalidated ${invalidated} stale segments from generation < ${currentGeneration}`);
+      console.log(`[AakashVani] invalidated ${invalidated} stale segments from generation < ${currentGeneration} (preserveCacheWindow=${preserveCacheWindow})`);
       // Reset currentIndex to re-scan from beginning
       this.currentIndex = 0;
     }
@@ -712,7 +723,13 @@ class SyncController {
       staleDrops: 0,
       cancellations: 0,
       cacheEvictions: 0,
+      recoveryLatencyMs: null,
     };
+
+    // Seek recovery tracking (Task 3)
+    this._seekStartTime = 0;
+    this._seekMeta = null;
+    this._recoveryRecorded = false;
 
     // Initialize scheduler's target language
     this.scheduler._targetLanguage = this.settings.language || 'te-IN';
@@ -807,6 +824,18 @@ class SyncController {
               this._languageSwitchStats.firstNewLanguageAudioAt = null;
               this._languageSwitchStats.lastOldLanguageAudioAt = null;
             }
+          }
+        }
+        // Task 3: Recovery latency measurement - record time from seek to first new-gen segment playback
+        if (this._seekStartTime && !this._recoveryRecorded) {
+          // Only measure recovery for segments in the current generation (post-seek)
+          if (schedSeg.generation === this._generation) {
+            const recoveryMs = Date.now() - this._seekStartTime;
+            this._resourceStats.recoveryLatencyMs = recoveryMs;
+            this._recoveryRecorded = true;
+            console.log(`[AakashVani] seek recovery: ${recoveryMs}ms (${this._seekMeta?.direction || 'unknown'} ${this._seekMeta?.distance?.toFixed(1) || '?'}s)`);
+            this._seekStartTime = 0;
+            this._seekMeta = null;
           }
         }
       };
@@ -1615,21 +1644,27 @@ class SyncController {
     }
   }
 
-  handleRateChange(rate) {
-    this.scheduler.handleRateChange(rate);
-    this.scheduler.tick();
+  // Task 3: Record seek metadata and start recovery timing
+  recordSeek(meta) {
+    this._seekMeta = meta;
+    this._seekStartTime = Date.now();
+    this._recoveryRecorded = false;
+    // Track if this was a backward seek (rewind) for cache preservation
+    this._lastSeekWasBackward = meta.direction === 'backward';
+    // Flush triggers generation increment in flush()
   }
 
-  duck(on) {
-    this.scheduler.duck(on);
-  }
-
-  flush() {
+  // Task 3: Flush with optional cache preservation for short backward seeks
+  flush(preserveCache = false) {
+    // Preserve cache window only for backward seeks (rewinds within 30s)
+    const preserveCacheWindow = preserveCache || this._lastSeekWasBackward;
     this._generation++;
     this.scheduler.setGeneration(this._generation);
-    this.scheduler.invalidateStaleGenerations(this._generation);
+    this.scheduler.invalidateStaleGenerations(this._generation, preserveCacheWindow);
     this._stopDriftMonitor();
-    this.scheduler.clear();
+    if (!preserveCache) {
+      this.scheduler.clear();
+    }
     this.queue = [];
     this._checkpointBuffer = [];
     this._translationCache.clear();
@@ -1646,6 +1681,17 @@ class SyncController {
     if (this.transcriptController) {
       this.transcriptController.reset();
     }
+    // Reset seek direction flag after flush
+    this._lastSeekWasBackward = false;
+  }
+
+  handleRateChange(rate) {
+    this.scheduler.handleRateChange(rate);
+    this.scheduler.tick();
+  }
+
+  duck(on) {
+    this.scheduler.duck(on);
   }
 
   // Periodic cleanup to prevent memory buildup over long sessions
