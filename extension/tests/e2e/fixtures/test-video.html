@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Test Video</title>
+  <style>
+    body { margin: 0; padding: 20px; font-family: system-ui; }
+    video { width: 100%; max-width: 800px; }
+  </style>
+</head>
+<body>
+  <h1>Test Video for AakashVani E2E</h1>
+  <video id="video" controls crossorigin="anonymous" playsinline>
+    <source src="test-video.webm" type="video/webm">
+    <track kind="captions" src="test-captions.vtt" srclang="en" label="English" default>
+  </video>
+  <script>
+    // Expose video element for test access
+    window.testVideo = document.getElementById('video');
+    
+    // Handle video errors
+    const video = document.getElementById('video');
+    video.addEventListener('error', (e) => {
+      console.error('Video error:', video.error);
+    });
+    
+    video.addEventListener('loadedmetadata', () => {
+      console.log('Video metadata loaded, duration:', video.duration);
+    });
+    
+    video.addEventListener('play', () => {
+      console.log('Video playing');
+    });
+  </script>
+</body>
+</html>

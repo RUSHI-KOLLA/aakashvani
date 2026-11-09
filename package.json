@@ -6,7 +6,9 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "for t in transcript_regression transcript_controller processline_lifecycle caption_pipeline adversarial tts_routing sarvam_api_key asr_fallback translation_mode; do node extension/tests/test_$t.js; done",
+    "test:e2e": "node extension/tests/test_browser_e2e.js",
+    "test:all": "npm test && npm run test:e2e"
   },
   "keywords": [],
   "author": "",

@@ -26,6 +26,7 @@ function section(name) { console.log(`\n--- ${name} ---`); }
 
 const SYNC_SRC = fs.readFileSync(path.join(__dirname, '../src/popup/sync_controller.js'), 'utf8');
 const TC_SRC = fs.readFileSync(path.join(__dirname, '../src/popup/transcript_controller.js'), 'utf8');
+const PERSISTENT_CACHE_SRC = fs.readFileSync(path.join(__dirname, '../src/popup/persistent_cache.js'), 'utf8');
 
 function makeSandbox(services = {}) {
   const ttsLog = [];
@@ -100,6 +101,9 @@ function makeSandbox(services = {}) {
   sandbox.globalThis = sandbox;
   sandbox.module = { exports: {} };
   vm.createContext(sandbox);
+
+  // Load PersistentCache first (needed by SyncController constructor)
+  vm.runInContext(PERSISTENT_CACHE_SRC, sandbox, { filename: 'persistent_cache.js' });
 
   // Load TranscriptController first (as manifest content_scripts ordering does),
   // then sync_controller.js which detects it as a window global.

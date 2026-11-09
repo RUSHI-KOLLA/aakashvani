@@ -39,6 +39,7 @@ const SYNC_SRC = fs.readFileSync(path.join(SRC, 'popup/sync_controller.js'), 'ut
 const TC_SRC = fs.readFileSync(path.join(SRC, 'popup/transcript_controller.js'), 'utf8');
 const SW_SRC = fs.readFileSync(path.join(SRC, 'popup/service_worker.js'), 'utf8');
 const OFF_SRC = fs.readFileSync(path.join(SRC, 'offscreen.js'), 'utf8');
+const PERSISTENT_CACHE_SRC = fs.readFileSync(path.join(SRC, 'popup/persistent_cache.js'), 'utf8');
 
 // ---------------------------------------------------------------
 // Service worker sandbox
@@ -161,11 +162,43 @@ function makeSyncSandbox(settings = {}) {
     URL: { createObjectURL: () => 'blob:url', revokeObjectURL: () => {} },
     Blob: class Blob { constructor(parts) { this.parts = parts; } },
     atob: (v) => Buffer.from(v, 'base64').toString('binary'),
+    indexedDB: {
+      open(name, version) {
+        const req = { onupgradeneeded: null, onsuccess: null, onerror: null, result: null };
+        setTimeout(() => {
+          const db = {
+            name, version: 1, objectStoreNames: { contains: () => true },
+            transaction(storeNames, mode) {
+              return {
+                objectStore(name) {
+                  return {
+                    get(key) { return { onsuccess: null, onerror: null, result: undefined }; },
+                    put(entry) { return { onsuccess: null, onerror: null }; },
+                    delete(key) { return { onsuccess: null, onerror: null }; },
+                    clear() { return { onsuccess: null, onerror: null }; },
+                    count() { return { onsuccess: null, onerror: null, result: 0 }; },
+                    getAll() { return { onsuccess: null, onerror: null, result: [] }; },
+                    index(name) { return { openCursor() { return { onsuccess: null, onerror: null, result: null }; } }; },
+                    createIndex(name, keyPath, options) {},
+                  };
+                },
+              };
+            },
+            close() {},
+          };
+          req.result = db;
+          if (req.onsuccess) req.onsuccess({ target: req });
+        }, 0);
+        return req;
+      },
+      deleteDatabase(name) { return { onsuccess: null, onerror: null }; },
+    },
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   sandbox.module = { exports: {} };
   vm.createContext(sandbox);
+  vm.runInContext(PERSISTENT_CACHE_SRC, sandbox, { filename: 'persistent_cache.js' });
   vm.runInContext(TC_SRC, sandbox, { filename: 'transcript_controller.js' });
   vm.runInContext(SYNC_SRC, sandbox, { filename: 'sync_controller.js' });
 
