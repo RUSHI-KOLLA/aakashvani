@@ -593,6 +593,7 @@
       try { old.video.removeEventListener('pause', old.pause); } catch (_) {}
       try { old.video.removeEventListener('play', old.play); } catch (_) {}
       try { old.video.removeEventListener('timeupdate', old.timeupdate); } catch (_) {}
+      try { old.video.removeEventListener('ratechange', old.ratechange); } catch (_) {}
       _videoRefs = null;
     }
 
@@ -624,13 +625,15 @@
     };
     const pauseHandler = () => controller.pauseDubbed?.();
     const playHandler = () => controller.resumeDubbed?.();
+    const rateChangeHandler = () => controller.handleRateChange?.(v.playbackRate);
 
     v.addEventListener('seeked', seekedHandler);
     v.addEventListener('pause', pauseHandler);
     v.addEventListener('play', playHandler);
     v.addEventListener('timeupdate', timeupdateHandler);
+    v.addEventListener('ratechange', rateChangeHandler);
 
-    _videoRefs = { video: v, seeked: seekedHandler, pause: pauseHandler, play: playHandler, timeupdate: timeupdateHandler };
+    _videoRefs = { video: v, seeked: seekedHandler, pause: pauseHandler, play: playHandler, timeupdate: timeupdateHandler, ratechange: rateChangeHandler };
   }
 
   document.addEventListener('yt-navigate-finish', () => {

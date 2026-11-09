@@ -639,6 +639,19 @@ class TimelineScheduler {
     // Instead rely on tick() re-evaluation and segment completion detection
   }
 
+  handleRateChange(rate) {
+    if (rate === 1) return;
+    for (const seg of this.segments) {
+      if (seg.generation !== this._generation) continue;
+      if (seg.state !== 'ready' && seg.state !== 'playing') continue;
+      const originalDuration = seg.targetEnd - seg.targetStart;
+      seg.targetEnd = seg.targetStart + originalDuration / rate;
+      if (seg.state === 'playing' && seg.audio) {
+        seg.audio.playbackRate = rate;
+      }
+    }
+  }
+
   clear() {
     if (this._monitorTimer) { clearInterval(this._monitorTimer); this._monitorTimer = null; }
     this.segments.forEach(s => this._cleanupSegment(s));
@@ -1571,6 +1584,11 @@ class SyncController {
       this.scheduler.startTickMonitor();
       this.pumpPipeline();
     }
+  }
+
+  handleRateChange(rate) {
+    this.scheduler.handleRateChange(rate);
+    this.scheduler.tick();
   }
 
   duck(on) {
