@@ -26,31 +26,81 @@ class PersistentCache {
 
   _openDatabase() {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open('AakashVaniCache', 1);
+      // Use version 3 to force upgrade and recreate stores if needed
+      const req = indexedDB.open('AakashVaniCache', 3);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
-        if (!db.objectStoreNames.contains(this.storeName)) {
-          const store = db.createObjectStore(this.storeName, { keyPath: 'key' });
+        // Create both stores needed: translation and tts
+        const stores = ['cache_translation', 'cache_tts'];
+        for (const storeName of stores) {
+          // Delete existing store if it exists (to handle corrupted state)
+          if (db.objectStoreNames.contains(storeName) && typeof db.deleteObjectStore === 'function') {
+            db.deleteObjectStore(storeName);
+          }
+          const store = db.createObjectStore(storeName, { keyPath: 'key' });
           store.createIndex('timestamp', 'timestamp', { unique: false });
         }
       };
       req.onsuccess = (e) => {
         this.db = e.target.result;
+        // Verify our store exists
+        if (!this.db.objectStoreNames.contains(this.storeName)) {
+          console.warn(`[AakashVani] PersistentCache "${this.name}": Store ${this.storeName} missing, will use memory fallback`);
+          this._idbAvailable = false;
+          this.db = null;
+          resolve(); // Resolve anyway, will use memory fallback
+          return;
+        }
         resolve();
       };
-      req.onerror = () => reject(req.error);
+      req.onerror = () => {
+        console.warn(`[AakashVani] PersistentCache "${this.name}": Failed to open database`, req.error);
+        this._idbAvailable = false;
+        this.db = null;
+        resolve(); // Resolve anyway, will use memory fallback
+      };
     });
+  }
+
+  // Ensure store exists, recreate if needed
+  async _ensureStore() {
+    if (!this._idbAvailable || !this.db) return false;
+    if (this.db.objectStoreNames.contains(this.storeName)) return true;
+    
+    console.warn(`[AakashVani] PersistentCache "${this.name}": Store missing, attempting recovery`);
+    try {
+      // Close current connection
+      this.db.close();
+      // Reopen with upgrade
+      await this._openDatabase();
+      return this._idbAvailable && this.db && this.db.objectStoreNames.contains(this.storeName);
+    } catch (e) {
+      console.warn(`[AakashVani] PersistentCache "${this.name}": Recovery failed`, e);
+      this._idbAvailable = false;
+      this.db = null;
+      return false;
+    }
   }
 
   async get(key) {
     if (!this._idbAvailable || !this.db) {
       return this._memoryFallback.get(key);
     }
+    // Ensure store exists before use
+    if (!(await this._ensureStore())) {
+      return this._memoryFallback.get(key);
+    }
     return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(this.storeName, 'readonly');
-      const req = tx.objectStore(this.storeName).get(key);
-      req.onsuccess = () => resolve(req.result?.value);
-      req.onerror = () => reject(req.error);
+      try {
+        const tx = this.db.transaction(this.storeName, 'readonly');
+        const req = tx.objectStore(this.storeName).get(key);
+        req.onsuccess = () => resolve(req.result?.value);
+        req.onerror = () => reject(req.error);
+      } catch (e) {
+        console.warn(`[AakashVani] PersistentCache "${this.name}" get failed, using memory fallback:`, e);
+        this._idbAvailable = false;
+        resolve(this._memoryFallback.get(key));
+      }
     });
   }
 
@@ -67,6 +117,11 @@ class PersistentCache {
       return;
     }
 
+    // Ensure store exists before use
+    if (!(await this._ensureStore())) {
+      return;
+    }
+
     // Check count and evict if at capacity
     const count = await this._count();
     if (count >= this.maxEntries) {
@@ -74,41 +129,63 @@ class PersistentCache {
     }
 
     return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(this.storeName, 'readwrite');
-      const req = tx.objectStore(this.storeName).put({
-        key,
-        value,
-        timestamp: Date.now()
-      });
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      try {
+        const tx = this.db.transaction(this.storeName, 'readwrite');
+        const req = tx.objectStore(this.storeName).put({
+          key,
+          value,
+          timestamp: Date.now()
+        });
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      } catch (e) {
+        console.warn(`[AakashVani] PersistentCache "${this.name}" set failed, using memory fallback:`, e);
+        this._idbAvailable = false;
+        resolve();
+      }
     });
   }
 
   async _count() {
+    if (!this._idbAvailable || !this.db) return 0;
+    if (!(await this._ensureStore())) return 0;
     return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(this.storeName, 'readonly');
-      const req = tx.objectStore(this.storeName).count();
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      try {
+        const tx = this.db.transaction(this.storeName, 'readonly');
+        const req = tx.objectStore(this.storeName).count();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      } catch (e) {
+        console.warn(`[AakashVani] PersistentCache "${this.name}" count failed:`, e);
+        this._idbAvailable = false;
+        resolve(0);
+      }
     });
   }
 
   async _evictOldest() {
+    if (!this._idbAvailable || !this.db) return;
+    if (!(await this._ensureStore())) return;
     return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(this.storeName, 'readwrite');
-      const index = tx.objectStore(this.storeName).index('timestamp');
-      const req = index.openCursor();
-      req.onsuccess = (e) => {
-        const cursor = e.target.result;
-        if (cursor) {
-          cursor.delete();
-          resolve();
-        } else {
-          resolve();
-        }
-      };
-      req.onerror = () => reject(req.error);
+      try {
+        const tx = this.db.transaction(this.storeName, 'readwrite');
+        const index = tx.objectStore(this.storeName).index('timestamp');
+        const req = index.openCursor();
+        req.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (cursor) {
+            cursor.delete();
+            resolve();
+          } else {
+            resolve();
+          }
+        };
+        req.onerror = () => reject(req.error);
+      } catch (e) {
+        console.warn(`[AakashVani] PersistentCache "${this.name}" evict failed:`, e);
+        this._idbAvailable = false;
+        resolve();
+      }
     });
   }
 
@@ -120,11 +197,21 @@ class PersistentCache {
       return;
     }
 
+    if (!(await this._ensureStore())) {
+      return;
+    }
+
     return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(this.storeName, 'readwrite');
-      const req = tx.objectStore(this.storeName).clear();
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      try {
+        const tx = this.db.transaction(this.storeName, 'readwrite');
+        const req = tx.objectStore(this.storeName).clear();
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      } catch (e) {
+        console.warn(`[AakashVani] PersistentCache "${this.name}" clear failed:`, e);
+        this._idbAvailable = false;
+        resolve();
+      }
     });
   }
 
@@ -137,16 +224,32 @@ class PersistentCache {
       return;
     }
 
+    if (!(await this._ensureStore())) {
+      for (const [key, value] of this._memoryFallback) {
+        memoryMap.set(key, value);
+      }
+      return;
+    }
+
     return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(this.storeName, 'readonly');
-      const req = tx.objectStore(this.storeName).getAll();
-      req.onsuccess = () => {
-        for (const entry of req.result) {
-          memoryMap.set(entry.key, entry.value);
+      try {
+        const tx = this.db.transaction(this.storeName, 'readonly');
+        const req = tx.objectStore(this.storeName).getAll();
+        req.onsuccess = () => {
+          for (const entry of req.result) {
+            memoryMap.set(entry.key, entry.value);
+          }
+          resolve();
+        };
+        req.onerror = () => reject(req.error);
+      } catch (e) {
+        console.warn(`[AakashVani] PersistentCache "${this.name}" hydrate failed, using memory fallback:`, e);
+        this._idbAvailable = false;
+        for (const [key, value] of this._memoryFallback) {
+          memoryMap.set(key, value);
         }
         resolve();
-      };
-      req.onerror = () => reject(req.error);
+      }
     });
   }
 }
