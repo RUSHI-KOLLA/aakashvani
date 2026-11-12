@@ -441,7 +441,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: true, accepted: true });
 
       } else if (msg.type === 'REGISTER_YOUTUBE_TAB') {
-        setYoutubeTabId(msg.tabId);
+        // tabId comes from sender.tab.id (content script's tab)
+        if (sender && sender.tab && sender.tab.id) {
+          setYoutubeTabId(sender.tab.id);
+        }
         sendResponse({ ok: true });
 
       } else {

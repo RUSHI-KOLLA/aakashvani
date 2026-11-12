@@ -665,8 +665,9 @@
   console.log('[AakashVani] caption observer active (stable timers, delta dispatch, DOM fallback)');
 
   // Register this tab as the YouTube tab for TTS streaming
+  // The service worker will extract tabId from sender.tab.id
   try {
-    chrome.runtime.sendMessage({ type: 'REGISTER_YOUTUBE_TAB', tabId: tabId }, (response) => {
+    chrome.runtime.sendMessage({ type: 'REGISTER_YOUTUBE_TAB' }, (response) => {
       if (chrome.runtime.lastError) {
         console.warn('[AakashVani] Failed to register YouTube tab:', chrome.runtime.lastError.message);
       }
