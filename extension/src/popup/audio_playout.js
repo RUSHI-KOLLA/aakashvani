@@ -270,6 +270,30 @@ class AudioPlayoutNode {
   }
   
   /**
+   * Set maximum playback rate scaling factor (clamped to JitterBuffer limits).
+   * Backend telemetry may recommend slowing down (scaling < 1.0) to prevent underruns.
+   * @param {number} scaling - Scaling factor [0.90, 1.15]
+   */
+  setMaxScaling(scaling) {
+    const clamped = Math.max(this._jitterBuffer.minScaling, Math.min(this._jitterBuffer.maxScaling, scaling));
+    // Update JitterBuffer's maxScaling constraint
+    this._jitterBuffer.maxScaling = clamped;
+    // Note: minScaling stays at default 0.90, only max is constrained by backend advice
+    console.log(`[AudioPlayoutNode] setMaxScaling: ${clamped.toFixed(3)}`);
+  }
+  
+  /**
+   * Set adaptive cushion threshold (chunks).
+   * Backend telemetry recommends cushion based on P50 latency.
+   * @param {number} cushion - Cushion chunks [1, 6]
+   */
+  setCushion(cushion) {
+    const clamped = Math.max(this._jitterBuffer.minCushion, Math.min(this._jitterBuffer.maxCushion, cushion));
+    this._jitterBuffer._cushion = clamped;
+    console.log(`[AudioPlayoutNode] setCushion: ${clamped}`);
+  }
+  
+  /**
    * Get the AudioContext.
    * @returns {AudioContext}
    */

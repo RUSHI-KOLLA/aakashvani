@@ -701,6 +701,9 @@ class SyncController {
     this._playout = null;
     this._initPlayout();
 
+    // Telemetry: periodic buffer health sampling (every 5s)
+    this._telemetryTimer = setInterval(() => this._sampleBufferHealth(), 5000);
+
     // Periodic memory cleanup (every 30s) to prevent accumulation over long sessions
     this._cleanupTimer = setInterval(() => this._periodicCleanup(), 30000);
 
@@ -1028,6 +1031,67 @@ class SyncController {
     } else {
       console.warn('[AakashVani] AudioPlayoutNode not available — streaming TTS will not work');
     }
+  }
+
+  // Telemetry: sample buffer health and fetch playout advice from backend
+  async _sampleBufferHealth() {
+    if (!this._playout) return;
+    
+    const jitterBuffer = this._playout.getJitterBuffer();
+    const state = jitterBuffer.getState();
+    
+    // Get P50 latencies from resource stats (tracking translation/TTS pipeline)
+    const translationMsP50 = this._getP50Latency('translation');
+    const ttsMsP50 = this._getP50Latency('tts');
+    
+    // Track underruns (buffer depth drops to 0)
+    // We infer underruns from jitterBuffer state transitions
+    const depth = state.depth;
+    const lateMs = this._resourceStats.recoveryLatencyMs || 0;
+    
+    const payload = {
+      depth,
+      underruns: this._resourceStats.underruns,
+      translation_ms_p50: translationMsP50,
+      tts_ms_p50: ttsMsP50,
+      late_ms: lateMs,
+    };
+    
+    try {
+      const resp = await fetch('http://127.0.0.1:8000/api/v1/telemetry/buffer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      
+      if (resp.ok) {
+        const advice = await resp.json();
+        this._playout.setMaxScaling(advice.scaling_factor);
+        this._playout.setCushion(advice.cushion_chunks);
+        console.log(`[AakashVani] Telemetry advice applied: scaling=${advice.scaling_factor.toFixed(3)}, cushion=${advice.cushion_chunks}`);
+      } else {
+        console.warn('[AakashVani] Telemetry request failed:', resp.status);
+      }
+    } catch (e) {
+      // Backend may not be running; silently ignore
+      console.debug('[AakashVani] Telemetry request error:', e.message);
+    }
+  }
+
+  // Helper to compute P50 latency from segment log
+  _getP50Latency(stage) {
+    const logs = this.scheduler.segmentLog || [];
+    const stageKey = stage === 'translation' ? 'translation_end' : 'tts_end';
+    const startKey = stage === 'translation' ? 'translation_start' : 'tts_start';
+    
+    const latencies = logs
+      .filter(e => e[stageKey] && e[startKey])
+      .map(e => e[stageKey] - e[startKey])
+      .filter(v => v > 0)
+      .sort((a, b) => a - b);
+    
+    if (latencies.length === 0) return 0;
+    return latencies[Math.floor(latencies.length * 0.5)];
   }
 
   // Initialize persistent IndexedDB caches and hydrate in-memory maps.
@@ -1827,6 +1891,7 @@ class SyncController {
       this._playout.clear();
     }
     if (this._cleanupTimer) { clearInterval(this._cleanupTimer); this._cleanupTimer = null; }
+    if (this._telemetryTimer) { clearInterval(this._telemetryTimer); this._telemetryTimer = null; }
     this.playing = false;
     this.duck(false);
     this._resourceStats.cancellations++;

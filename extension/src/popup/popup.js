@@ -76,10 +76,6 @@ async function checkServer() {
       return true;
     }
   } catch (_) { /* fallthrough */ }
-  try {
-    const res = await fetch(`${engine}/`, { signal: AbortSignal.timeout(3000) });
-    if (res.ok) { setStatus('ok', 'Engine running'); return true; }
-  } catch (_) {}
   setStatus('err', 'Engine not reachable');
   showWarning('Start the backend: cd backend && ./venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000');
   return false;

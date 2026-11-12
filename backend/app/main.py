@@ -27,7 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv()  # reads backend/.env when run outside containers
 
-from app.routers import translate, piper, tts, asr  # noqa: E402  (after dotenv)
+from app.routers import translate, piper, tts, asr, telemetry  # noqa: E402  (after dotenv)
 
 HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8000"))
@@ -56,6 +56,7 @@ app.include_router(translate.router)
 app.include_router(piper.router)
 app.include_router(tts.router)
 app.include_router(asr.router)
+app.include_router(telemetry.router)
 
 
 @app.get("/")
