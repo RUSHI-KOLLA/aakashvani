@@ -88,7 +88,7 @@ class JitterBuffer {
   /**
    * Pop the next chunk from the buffer.
    * Returns null if buffer is empty.
-   * @returns {{pcm16: Uint8Array, duration: number, sampleRate: number} | null}
+   * @returns {{pcm16: Uint8Array, duration: number, sampleRate: number, scalingAtPush: number} | null}
    */
   pop() {
     if (this._queue.length === 0) {
@@ -113,8 +113,8 @@ class JitterBuffer {
       this._simulatedCurrentTime = 0;
     }
 
-    // Return chunk without internal scheduling fields
-    return { pcm16: chunk.pcm16, duration: chunk.duration, sampleRate: chunk.sampleRate };
+    // Return chunk with scalingAtPush for correct playback rate
+    return { pcm16: chunk.pcm16, duration: chunk.duration, sampleRate: chunk.sampleRate, scalingAtPush: chunk.scalingAtPush };
   }
 
   /**
