@@ -3,10 +3,13 @@
 // Graph: AudioBufferSourceNode → GainNode → Destination (NEVER direct to destination)
 // 30ms linear ramps on GainNode.gain at chunk boundaries and on duck().
 
-// Load JitterBuffer for Node.js test environment
+// In Node.js tests, require JitterBuffer. In browser, it's loaded globally via manifest ordering (jitter_buffer.js first).
 let JitterBuffer;
 if (typeof module !== 'undefined' && module.exports) {
   ({ JitterBuffer } = require('./jitter_buffer.js'));
+} else if (typeof window !== 'undefined' && window.JitterBuffer) {
+  // Browser: JitterBuffer already loaded as global from jitter_buffer.js
+  JitterBuffer = window.JitterBuffer;
 }
 
 /**
@@ -389,6 +392,6 @@ if (typeof module !== 'undefined' && module.exports) {
   // JitterBuffer already required at top of file
   module.exports = { AudioPlayoutNode, JitterBuffer };
 } else if (typeof window !== 'undefined') {
-  // In browser, JitterBuffer is loaded via manifest ordering
+  // In browser, JitterBuffer is already global from jitter_buffer.js
   window.AudioPlayoutNode = AudioPlayoutNode;
 }
