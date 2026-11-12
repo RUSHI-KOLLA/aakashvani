@@ -332,13 +332,13 @@ async function run() {
     const tc = env.controller.transcriptController;
     env.controller.video = makeVideo(10);
 
-    // Captions commit "hello world test" first
+    // Captions commit "hello world test." first (with punctuation for phrase-boundary commit)
     const capCap = tc.ingestCaption({
-      id: 'texttrack-1', text: 'hello world test', startTime: 10, endTime: 13,
+      id: 'texttrack-1', text: 'hello world test.', startTime: 10, endTime: 13,
       duration: 3, source: 'texttrack', untimed: false, capturedAt: Date.now(),
     }, 'texttrack', 10);
-    // Force-commit (short-circuit stability)
-    tc.uncommitted = 'hello world test';
+    // Force-commit via phrase boundary (punctuation)
+    tc.uncommitted = 'hello world test.';
     tc.uncommittedFirstSeen = Date.now() - 3000;
     tc.uncommittedObservations = 2;
     const committed = tc.reconcile(capCap);
