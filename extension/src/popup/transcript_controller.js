@@ -21,12 +21,15 @@
 const CONFIG = {
   // Stability: how long a token must survive unchanged before commitment
   MIN_STABILITY_MS: 300,          // min time a token must be unchanged
-  MAX_STABILITY_MS: 2000,         // max wait before forced commitment
+  MAX_STABILITY_MS: 2000,         // soft max wait before forced commitment (with word gate)
   MIN_OBSERVATIONS: 2,            // min consecutive observations of same text
-  // Phrase segmentation
+  // Phrase segmentation / SOV gating
+  MIN_PHRASE_WORDS: 6,            // min words before a fragment without punctuation can commit
   MAX_PHRASE_CHARS: 120,          // max chars per phrase
   MAX_PHRASE_WAIT_MS: 2000,       // max wait before releasing a phrase (>= MAX_STABILITY_MS)
   MIN_PAUSE_CHARS: 40,            // min gap to treat as phrase boundary (chars)
+  // Hard cap: absolute fallback (2× MAX_STABILITY_MS)
+  HARD_CAP_STABILITY_MS: 4000,    // absolute max wait before forced commitment regardless of words
   // Caption health
   STALE_CAPTION_MS: 5000,         // no new caption text → consider stale
   ASR_FALLBACK_MS: 8000,          // no usable caption → trigger ASR fallback
@@ -416,7 +419,12 @@ class TranscriptController {
     // (new words observed) to pipeline latency. The audio is cached and used
     // when the segment commits. If the text is later retracted/replaced, the
     // cached audio is simply not used.
-    if ((relation === 'growth' || relation === 'same') && this.onSpeculativeTranslate) {
+    // Gate: only speculate if wordCount >= MIN_PHRASE_WORDS OR phraseBoundary exists,
+    // so speculation and commitment agree on what constitutes a "complete enough" phrase.
+    const speculativeWordCount = _tokens(this.uncommitted).length;
+    const speculativePhraseBoundary = this._detectPhraseBoundary(this.uncommitted);
+    if ((relation === 'growth' || relation === 'same') && this.onSpeculativeTranslate &&
+        (speculativeWordCount >= this.config.MIN_PHRASE_WORDS || speculativePhraseBoundary)) {
       this.onSpeculativeTranslate(this.uncommitted, caption);
     }
 
@@ -539,16 +547,21 @@ class TranscriptController {
       shouldCommit = true;
       reason = 'phrase-boundary';
     }
-    // Max wait deadline — release best available
-    else if (stableMs >= this.config.MAX_STABILITY_MS) {
+    // Soft max wait deadline — release if enough words accumulated
+    else if (stableMs >= this.config.MAX_STABILITY_MS && wordCount >= this.config.MIN_PHRASE_WORDS) {
       shouldCommit = true;
       reason = 'max-wait';
     }
-    // Min stability + min observations — BUT NOT for short fragments (< 4 words)
-    // without a phrase boundary. Short fragments should accumulate until
-    // phrase boundary or max-wait to avoid fragmented dispatch.
+    // Hard cap — absolute fallback regardless of word count (2× MAX_STABILITY_MS)
+    else if (stableMs >= this.config.HARD_CAP_STABILITY_MS) {
+      shouldCommit = true;
+      reason = 'hard-cap';
+    }
+    // Min stability + min observations + word gate (MIN_PHRASE_WORDS = 6)
+    // Short fragments without punctuation should accumulate until phrase boundary,
+    // soft max-wait with word gate, or hard cap.
     else if (stableMs >= this.config.MIN_STABILITY_MS && obsCount >= this.config.MIN_OBSERVATIONS) {
-      if (wordCount >= 4 || phraseBoundary) {
+      if (wordCount >= this.config.MIN_PHRASE_WORDS || phraseBoundary) {
         shouldCommit = true;
         reason = 'stable';
       }

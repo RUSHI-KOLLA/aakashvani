@@ -156,7 +156,7 @@ async function run() {
     // 5a: Min stability not met — no commitment
     {
       const tc = new TranscriptController({
-        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2 },
+        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2, MIN_PHRASE_WORDS: 6 },
       });
       // Manually set pending text
       tc.uncommitted = 'Hello world';
@@ -166,24 +166,53 @@ async function run() {
       assert(segments === null || segments.length === 0, 'min stability: not committed yet');
     }
 
-    // 5b: Max wait deadline — forced commitment
+    // 5b: Soft max wait deadline — commits only if wordCount >= MIN_PHRASE_WORDS (6)
     {
       const tc = new TranscriptController({
-        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2 },
+        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2, MIN_PHRASE_WORDS: 6 },
       });
-      tc.uncommitted = 'Hello world';
-      tc.uncommittedFirstSeen = Date.now() - 2500; // 2.5s ago, exceeds max
-      tc.uncommittedObservations = 1;
-      const segments = tc._checkStability(makeCaption('Hello world', 5, 8));
-      assert(segments !== null && segments.length === 1, 'max wait: committed despite few observations');
-      assert(segments[0].text === 'Hello world', 'max wait: correct text committed');
-      assert(segments[0].commitReason === 'max-wait', 'max wait: correct reason');
+      // 6 words, 2.5s ago — exceeds MAX_STABILITY_MS with enough words
+      tc.uncommitted = 'The quick brown fox jumps now';
+      tc.uncommittedFirstSeen = Date.now() - 2500;
+      tc.uncommittedObservations = 2;
+      const segments = tc._checkStability(makeCaption('The quick brown fox jumps now', 5, 8));
+      assert(segments !== null && segments.length === 1, 'soft max-wait: committed with >=6 words');
+      assert(segments[0].text === 'The quick brown fox jumps now', 'soft max-wait: correct text committed');
+      assert(segments[0].commitReason === 'max-wait', 'soft max-wait: correct reason');
     }
 
-    // 5c: Phrase boundary — immediate commitment
+    // 5c: Soft max wait deadline — does NOT commit if wordCount < MIN_PHRASE_WORDS (6)
     {
       const tc = new TranscriptController({
-        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2 },
+        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2, MIN_PHRASE_WORDS: 6 },
+      });
+      // Only 2 words, 2.5s ago — exceeds MAX_STABILITY_MS but NOT enough words
+      tc.uncommitted = 'Hello world';
+      tc.uncommittedFirstSeen = Date.now() - 2500;
+      tc.uncommittedObservations = 2;
+      const segments = tc._checkStability(makeCaption('Hello world', 5, 8));
+      assert(segments === null || segments.length === 0, 'soft max-wait: NOT committed with <6 words');
+    }
+
+    // 5d: Hard cap (4000ms) — commits regardless of word count
+    {
+      const tc = new TranscriptController({
+        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2, MIN_PHRASE_WORDS: 6, HARD_CAP_STABILITY_MS: 4000 },
+      });
+      // Only 2 words, 4.5s ago — exceeds HARD_CAP_STABILITY_MS
+      tc.uncommitted = 'Hello world';
+      tc.uncommittedFirstSeen = Date.now() - 4500;
+      tc.uncommittedObservations = 1;
+      const segments = tc._checkStability(makeCaption('Hello world', 5, 8));
+      assert(segments !== null && segments.length === 1, 'hard cap: committed regardless of word count');
+      assert(segments[0].text === 'Hello world', 'hard cap: correct text committed');
+      assert(segments[0].commitReason === 'hard-cap', 'hard cap: correct reason');
+    }
+
+    // 5e: Phrase boundary — immediate commitment (punctuation overrides word gate)
+    {
+      const tc = new TranscriptController({
+        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2, MIN_PHRASE_WORDS: 6 },
       });
       tc.uncommitted = 'Hello world.';
       tc.uncommittedFirstSeen = Date.now() - 100; // only 100ms ago
@@ -193,10 +222,37 @@ async function run() {
       assert(segments[0].commitReason === 'phrase-boundary', 'phrase boundary: correct reason');
     }
 
-    // 5d: Committed text accumulates
+    // 5f: Stable with word gate — commits if wordCount >= MIN_PHRASE_WORDS and min stability met
     {
       const tc = new TranscriptController({
-        config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 1 },
+        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2, MIN_PHRASE_WORDS: 6 },
+      });
+      // 6 words, 500ms ago, 2 observations
+      tc.uncommitted = 'The quick brown fox jumps now';
+      tc.uncommittedFirstSeen = Date.now() - 500;
+      tc.uncommittedObservations = 2;
+      const segments = tc._checkStability(makeCaption('The quick brown fox jumps now', 5, 8));
+      assert(segments !== null && segments.length === 1, 'stable: committed with >=6 words');
+      assert(segments[0].commitReason === 'stable', 'stable: correct reason');
+    }
+
+    // 5g: Stable but < MIN_PHRASE_WORDS — does NOT commit without phrase boundary
+    {
+      const tc = new TranscriptController({
+        config: { MIN_STABILITY_MS: 300, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 2, MIN_PHRASE_WORDS: 6 },
+      });
+      // 3 words, 500ms ago, 2 observations
+      tc.uncommitted = 'Hello brave world';
+      tc.uncommittedFirstSeen = Date.now() - 500;
+      tc.uncommittedObservations = 2;
+      const segments = tc._checkStability(makeCaption('Hello brave world', 5, 8));
+      assert(segments === null || segments.length === 0, 'stable: NOT committed with <6 words and no punctuation');
+    }
+
+    // 5h: Committed text accumulates (phrase boundaries with periods)
+    {
+      const tc = new TranscriptController({
+        config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 2000, MIN_OBSERVATIONS: 1, MIN_PHRASE_WORDS: 6 },
       });
       // First segment - with phrase boundary (period)
       tc.uncommitted = 'Hello.';
