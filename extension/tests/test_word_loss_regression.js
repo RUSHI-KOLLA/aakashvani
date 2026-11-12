@@ -21,6 +21,7 @@ const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..');
 const SYNC_SRC = fs.readFileSync(path.join(ROOT, 'src/popup/sync_controller.js'), 'utf8');
+const PERSISTENT_CACHE_SRC = fs.readFileSync(path.join(ROOT, 'src/popup/persistent_cache.js'), 'utf8');
 
 let _pass = 0;
 let _fail = 0;
@@ -502,6 +503,10 @@ function makeSyncSandbox(options = {}) {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  
+  // Load PersistentCache into sandbox (needed by SyncController constructor)
+  vm.runInContext(PERSISTENT_CACHE_SRC, sandbox, { filename: 'persistent_cache.js' });
+  
   vm.runInContext(SYNC_SRC, sandbox, { filename: 'sync_controller.js' });
   const controller = sandbox.window.__aakashvani;
   controller.attach(video);

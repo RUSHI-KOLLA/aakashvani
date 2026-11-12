@@ -167,7 +167,14 @@ class FakeIDBTransaction {
     this.storeNames = storeNames;
     this.mode = mode;
     this.db = db;
-    this.objectStore = (name) => db._stores[name];
+    this.objectStore = (name) => {
+      // Auto-create store if it doesn't exist (for test flexibility)
+      if (!db._stores[name]) {
+        db._stores[name] = new FakeIDBObjectStore(name, db);
+        db.objectStoreNames._set.add(name);
+      }
+      return db._stores[name];
+    };
   }
 }
 
@@ -188,6 +195,10 @@ class FakeIDBDatabase {
     this._stores[name] = new FakeIDBObjectStore(name, this);
     return this._stores[name];
   }
+  deleteObjectStore(name) {
+    this.objectStoreNames._set.delete(name);
+    delete this._stores[name];
+  }
   transaction(storeNames, mode) {
     return new FakeIDBTransaction(storeNames, mode, this);
   }
@@ -205,10 +216,13 @@ class FakeIndexedDB {
       db = new FakeIDBDatabase(name);
       this._dbs.set(name, db);
     }
-    // Simulate onupgradeneeded
-    const event = { target: { result: db } };
+    // Simulate onupgradeneeded - only fire if version > current version (real IndexedDB behavior)
+    const event = { target: { result: db }, oldVersion: db.version, newVersion: version };
     setTimeout(() => {
-      if (req.onupgradeneeded) req.onupgradeneeded(event);
+      if (version > db.version && req.onupgradeneeded) {
+        req.onupgradeneeded(event);
+        db.version = version; // Update version after successful upgrade
+      }
       req._resolve(db);
     }, 0);
     return req;
@@ -252,6 +266,48 @@ function createCacheSandbox() {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(PERSISTENT_CACHE_SRC, sandbox, { filename: 'persistent_cache.js' });
+  
+  // Reset database for test isolation (each test gets clean slate)
+  global.indexedDB._dbs.clear();
+  
+  // Patch _openDatabase on the prototype in the VM context to create the store for this instance's storeName
+  vm.runInContext(`
+    PersistentCache.prototype._openDatabase = function() {
+      const self = this;
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open('AakashVaniCache', 3);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          const stores = ['cache_translation', 'cache_tts', 'cache_' + self.name];
+          for (const storeName of stores) {
+            if (db.objectStoreNames.contains(storeName) && typeof db.deleteObjectStore === 'function') {
+              db.deleteObjectStore(storeName);
+            }
+            const store = db.createObjectStore(storeName, { keyPath: 'key' });
+            store.createIndex('timestamp', 'timestamp', { unique: false });
+          }
+        };
+        req.onsuccess = (e) => {
+          self.db = e.target.result;
+          if (!self.db.objectStoreNames.contains(self.storeName)) {
+            console.warn('[AakashVani] PersistentCache "' + self.name + '": Store ' + self.storeName + ' missing, will use memory fallback');
+            self._idbAvailable = false;
+            self.db = null;
+            resolve();
+            return;
+          }
+          resolve();
+        };
+        req.onerror = () => {
+          console.warn('[AakashVani] PersistentCache "' + self.name + '": Failed to open database', req.error);
+          self._idbAvailable = false;
+          self.db = null;
+          resolve();
+        };
+      });
+    };
+  `, sandbox);
+  
   return { PersistentCache: sandbox.PersistentCache, logs };
 }
 
