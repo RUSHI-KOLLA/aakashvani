@@ -697,6 +697,10 @@ class SyncController {
     this._checkpointBuffer = [];
     this._checkpointBufferMax = 10;
 
+    // Audio playout node for streaming TTS (Task 4)
+    this._playout = null;
+    this._initPlayout();
+
     // Periodic memory cleanup (every 30s) to prevent accumulation over long sessions
     this._cleanupTimer = setInterval(() => this._periodicCleanup(), 30000);
 
@@ -862,13 +866,19 @@ class SyncController {
       };
       // Speculative translation: start translate+TTS on growth (new words observed)
       // to pipeline latency. Audio is cached in _ttsCache and used on commit.
+      // Only applies to non-streaming backends (Sarvam) since streaming (Piper)
+      // doesn't produce a cacheable base64 blob.
       this.transcriptController.onSpeculativeTranslate = async (text, caption) => {
         if (!text || !caption) return;
-        const cacheKey = `${text}|${this.settings.language || 'te-IN'}|${this.settings.ttsBackend || 'piper'}`;
+        const backend = this.settings.ttsBackend || 'piper';
+        
+        // Skip speculative TTS for streaming backend (Piper) - no cacheable audio blob
+        if (backend === 'piper') return;
+        
+        const cacheKey = `${text}|${this.settings.language || 'te-IN'}|${backend}`;
         if (this._ttsCache.has(cacheKey)) return; // Already cached
         
         try {
-          const backend = this.settings.ttsBackend || 'piper';
           const lang = this.settings.language || 'te-IN';
           const apiKey = this.settings.apiKey || '';
           
@@ -879,7 +889,7 @@ class SyncController {
           if (!translateRes || !translateRes.ok || !translateRes.translated) return;
           const translated = translateRes.translated;
           
-          // TTS
+          // TTS (non-streaming only for speculative caching)
           const ttsRes = await chrome.runtime.sendMessage({
             type: 'TTS_ONLY', text: translated, language: lang, backend, apiKey
           });
@@ -1008,6 +1018,16 @@ class SyncController {
         this._finalizeStreamingTts(msg);
       }
     });
+  }
+
+  // Initialize AudioPlayoutNode for streaming TTS (Task 4)
+  _initPlayout() {
+    if (typeof AudioPlayoutNode !== 'undefined') {
+      this._playout = new AudioPlayoutNode();
+      console.log('[AakashVani] AudioPlayoutNode initialized for streaming TTS');
+    } else {
+      console.warn('[AakashVani] AudioPlayoutNode not available — streaming TTS will not work');
+    }
   }
 
   // Initialize persistent IndexedDB caches and hydrate in-memory maps.
@@ -1213,6 +1233,22 @@ class SyncController {
             if (result && result.audioBase64) { try { const tmp = this.makeAudio(result.audioBase64); URL.revokeObjectURL(tmp.url); } catch (_) {} }
             return;
           }
+          // Handle streaming result (Piper) - no audioBase64, plays via AudioPlayoutNode
+          if (result && result.streaming) {
+            // Track prefetch for streaming segments
+            this._prefetchStats.segmentsPrepared++;
+            if (caption.startTime != null && this.video) {
+              const bufferLeadMs = (caption.startTime - this.video.currentTime) * 1000;
+              this._prefetchStats.totalBufferLeadMs += bufferLeadMs;
+              this._prefetchStats.bufferLeadSamples++;
+            }
+            // Lifecycle: queued → playing (streaming)
+            if (caption.seq !== undefined && this.transcriptController) {
+              this.transcriptController.markPlaying(caption.id);
+            }
+            return;
+          }
+          // Handle non-streaming result (Sarvam, etc.) - has audioBase64 for scheduler
           if (result && result.audioBase64) {
             this.scheduler.addSegment(caption, result.audioBase64);
             this.scheduler.tick();
@@ -1459,6 +1495,35 @@ class SyncController {
       this.transcriptController.markTranslating(caption.id, backend);
     }
 
+    // Dual-engine routing (Task 4.5):
+    // - Piper (piper) → TTS_STREAM streaming path
+    // - Sarvam (sarvam) → TTS_ONLY non-streaming path with JitterBuffer emulation
+    if (backend === 'piper') {
+      // Streaming TTS for Piper: fire-and-forget, chunks arrive via TTS_STREAM_CHUNK
+      // and are played through AudioPlayoutNode. Returns streaming indicator.
+      try {
+        await chrome.runtime.sendMessage({
+          type: 'TTS_STREAM',
+          text: translated,
+          language: lang,
+        });
+      } catch (e) {
+        if (genAtStart !== undefined && genAtStart !== this._generation) return null;
+        console.warn(`[AakashVani] TTS_STREAM transport error:`, e.message);
+        return null;
+      }
+      
+      // Lifecycle: synthesizing → queued (streaming)
+      if (caption.seq !== undefined && this.transcriptController) {
+        this.transcriptController.markSynthesizing(caption.id);
+        // For streaming, we don't have audioBase64 yet; mark as queued with streaming flag
+        this.transcriptController.markQueued(caption.id, null, null, null, { streaming: true });
+      }
+
+      return { streaming: true, backend: 'piper' };
+    }
+
+    // Sarvam (non-streaming) path with JitterBuffer emulation
     // C3: Check TTS cache — key includes backend/provider so Piper and Sarvam
     // audio for the same text+lang never collide.
     const ttsCacheKey = `${translated}|${lang}|${backend}`;
@@ -1466,7 +1531,6 @@ class SyncController {
     let ttsDuration = null;
     let ttsRequestId = null;
     if (!audioBase64) {
-      // Regular TTS for ALL backends (Piper, Sarvam, etc.) — unified path like Sarvam
       let tts;
       try {
         tts = await chrome.runtime.sendMessage({ type: 'TTS_ONLY', text: translated, language: lang, backend, apiKey: settings.apiKey || '' });
@@ -1509,6 +1573,21 @@ class SyncController {
       await this._persistentTtsCache.set(ttsCacheKey, audioBase64);
     }
 
+    // JitterBuffer emulation for Sarvam: decode base64 and push as single chunk
+    // to AudioPlayoutNode for consistent playback path (Task 4.5)
+    if (this._playout && audioBase64) {
+      try {
+        const pcm16 = this._decodeBase64ToPcm16(audioBase64);
+        // Estimate duration from base64 (WAV header parsing would be more accurate)
+        // For now, use cached duration or estimate
+        const duration = ttsDuration || (pcm16.length / 2 / 22050); // approximate
+        this._playout.push(pcm16, duration, 22050, 1);
+        console.log('[AakashVani] Sarvam audio pushed to AudioPlayoutNode (JitterBuffer emulation)');
+      } catch (e) {
+        console.warn('[AakashVani] Failed to push Sarvam audio to AudioPlayoutNode:', e.message);
+      }
+    }
+
     // Lifecycle: synthesizing → queued
     if (caption.seq !== undefined && this.transcriptController) {
       this.transcriptController.markSynthesizing(caption.id);
@@ -1516,6 +1595,43 @@ class SyncController {
     }
 
     return { audioBase64, durationSeconds: ttsDuration, requestId: ttsRequestId };
+  }
+
+  /**
+   * Decode base64 WAV to raw PCM16 Uint8Array.
+   * Assumes 16-bit PCM WAV format (standard for our TTS backends).
+   * @param {string} base64 - Base64 encoded WAV audio
+   * @returns {Uint8Array} Raw PCM16 data
+   */
+  _decodeBase64ToPcm16(base64) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    
+    // Parse WAV header to find data chunk
+    // WAV header: RIFF (4) + size (4) + WAVE (4) + fmt (4) + fmtSize (4) + fmtData + data (4) + dataSize (4) + data
+    const view = new DataView(bytes.buffer);
+    
+    // Verify RIFF/WAVE
+    if (view.getUint32(0, false) !== 0x52494646 || // 'RIFF'
+        view.getUint32(8, false) !== 0x57415645) {  // 'WAVE'
+      throw new Error('Invalid WAV format');
+    }
+    
+    // Find 'data' chunk
+    let offset = 12; // After RIFF header
+    while (offset < bytes.length - 8) {
+      const chunkId = view.getUint32(offset, false);
+      const chunkSize = view.getUint32(offset + 4, true); // LE
+      if (chunkId === 0x64617461) { // 'data'
+        return bytes.slice(offset + 8, offset + 8 + chunkSize);
+      }
+      offset += 8 + chunkSize;
+    }
+    
+    throw new Error('WAV data chunk not found');
   }
 
   // ---- P1-7: Retry buffered captions when checkpoint becomes ready ----
@@ -1526,10 +1642,38 @@ class SyncController {
       if (item.genAtStart !== this._generation) continue;
       try {
         const backend = this.settings.ttsBackend || 'piper';
-        const tts = await chrome.runtime.sendMessage({ type: 'TTS_ONLY', text: item.translated, language: this.settings.language || 'te-IN', backend, apiKey: this.settings.apiKey || '' });
-        if (tts && tts.ok && item.genAtStart === this._generation) {
-          await this.scheduler.addSegment(item.caption, tts.audio);
-          this.scheduler.tick();
+        const lang = this.settings.language || 'te-IN';
+        
+        if (backend === 'piper') {
+          // For Piper, use streaming TTS
+          await chrome.runtime.sendMessage({
+            type: 'TTS_STREAM',
+            text: item.translated,
+            language: lang,
+          });
+          // Streaming doesn't return audioBase64; scheduler not used for streaming
+          // Mark as queued for transcript controller
+          if (item.caption.seq !== undefined && this.transcriptController) {
+            this.transcriptController.markQueued(item.caption.id, null, null, null, { streaming: true });
+            this.transcriptController.markPlaying(item.caption.id);
+          }
+        } else {
+          // For Sarvam, use non-streaming TTS
+          const tts = await chrome.runtime.sendMessage({ type: 'TTS_ONLY', text: item.translated, language: lang, backend, apiKey: this.settings.apiKey || '' });
+          if (tts && tts.ok && item.genAtStart === this._generation) {
+            await this.scheduler.addSegment(item.caption, tts.audio);
+            this.scheduler.tick();
+            // Also push to AudioPlayoutNode for JitterBuffer emulation
+            if (this._playout && tts.audio) {
+              try {
+                const pcm16 = this._decodeBase64ToPcm16(tts.audio);
+                const duration = tts.duration_seconds || (pcm16.length / 2 / 22050);
+                this._playout.push(pcm16, duration, 22050, 1);
+              } catch (e) {
+                console.warn('[AakashVani] Failed to push checkpoint Sarvam audio to AudioPlayoutNode:', e.message);
+              }
+            }
+          }
         }
       } catch (e) {
         console.warn(`[AakashVani] checkpoint buffer retry failed:`, e.message);
@@ -1566,67 +1710,27 @@ class SyncController {
 
   // ---- Streaming TTS playback (chunks arrive from service worker) ----
   _playStreamingTtsChunk(msg) {
-    // Initialize streaming audio context on first chunk
-    if (!this._streamingAudioCtx) {
-      this._streamingAudioCtx = new AudioContext({ sampleRate: msg.sampleRate });
-      this._streamingChunkQueue = [];
-      this._streamingIsPlaying = false;
-      this._streamingChunkCount = 0;
-      this._streamingTotalDuration = 0;
-      console.log('[AakashVani] Streaming TTS: initialized AudioContext at', msg.sampleRate, 'Hz');
+    if (!this._playout) {
+      console.warn('[AakashVani] AudioPlayoutNode not initialized, cannot play streaming TTS chunk');
+      return;
     }
-
+    
     // Convert array back to Uint8Array
     const pcm16 = new Uint8Array(msg.pcm16);
     const duration = pcm16.length / 2 / msg.channels / msg.sampleRate; // seconds
     
-    // Queue chunk for sequential playback
-    this._streamingChunkQueue.push({ pcm16, duration, sampleRate: msg.sampleRate, channels: msg.channels });
-    
-    if (!this._streamingIsPlaying) {
-      this._playNextStreamingChunk();
+    // Push to AudioPlayoutNode (handles jitter buffering, scheduling, pop-free ramps)
+    try {
+      this._playout.push(pcm16, duration, msg.sampleRate, msg.channels);
+    } catch (e) {
+      console.error('[AakashVani] AudioPlayoutNode push failed:', e);
     }
-  }
-
-  _playNextStreamingChunk() {
-    if (this._streamingChunkQueue.length === 0) {
-      this._streamingIsPlaying = false;
-      return;
-    }
-    this._streamingIsPlaying = true;
-    
-    const { pcm16, duration, sampleRate, channels } = this._streamingChunkQueue.shift();
-    
-    // Create AudioBuffer from PCM16
-    const audioBuffer = this._streamingAudioCtx.createBuffer(channels, pcm16.length / 2 / channels, sampleRate);
-    const data = audioBuffer.getChannelData(0);
-    const int16 = new Int16Array(pcm16.buffer, pcm16.byteOffset, pcm16.length / 2);
-    for (let i = 0; i < int16.length; i++) {
-      data[i] = int16[i] / 32768.0;
-    }
-    
-    const source = this._streamingAudioCtx.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(this._streamingAudioCtx.destination);
-    source.onended = () => {
-      this._streamingTotalDuration += audioBuffer.duration;
-      this._streamingChunkCount++;
-      this._playNextStreamingChunk();
-    };
-    source.start(0);
   }
 
   _finalizeStreamingTts(msg) {
     console.log('[AakashVani] Streaming TTS completed:', msg.chunkCount, 'chunks,', msg.totalDuration.toFixed(2), 's');
-    // Clean up
-    if (this._streamingAudioCtx) {
-      this._streamingAudioCtx.close().catch(() => {});
-      this._streamingAudioCtx = null;
-    }
-    this._streamingChunkQueue = [];
-    this._streamingIsPlaying = false;
-    this._streamingChunkCount = 0;
-    this._streamingTotalDuration = 0;
+    // AudioPlayoutNode handles cleanup internally; we just log completion
+    // The JitterBuffer will drain naturally as chunks are played
   }
 
   // ---- P1-5: Invalidate stale TTS for a caption ID (correction arrived) ----
@@ -1664,6 +1768,10 @@ class SyncController {
       this.scheduler.duck(false);
       console.log('[AakashVani] dub paused (video paused)');
     }
+    // Also pause AudioPlayoutNode for streaming TTS
+    if (this._playout) {
+      this._playout.duck(0);
+    }
   }
 
   resumeDubbed() {
@@ -1679,6 +1787,10 @@ class SyncController {
       this.scheduler.tick();
       this.scheduler.startTickMonitor();
       this.pumpPipeline();
+    }
+    // Also resume AudioPlayoutNode for streaming TTS
+    if (this._playout) {
+      this._playout.unduck();
     }
   }
 
@@ -1710,6 +1822,10 @@ class SyncController {
     // Clear persistent caches as well
     this._persistentTranslationCache?.clear?.();
     this._persistentTtsCache?.clear?.();
+    // Clear AudioPlayoutNode (Task 4)
+    if (this._playout) {
+      this._playout.clear();
+    }
     if (this._cleanupTimer) { clearInterval(this._cleanupTimer); this._cleanupTimer = null; }
     this.playing = false;
     this.duck(false);
@@ -1730,6 +1846,10 @@ class SyncController {
 
   duck(on) {
     this.scheduler.duck(on);
+    // Also duck AudioPlayoutNode for streaming TTS (Task 4)
+    if (this._playout) {
+      this._playout.duck(on ? (this.settings.ducking ?? 1) / 100 : 1.0);
+    }
   }
 
   // Periodic cleanup to prevent memory buildup over long sessions

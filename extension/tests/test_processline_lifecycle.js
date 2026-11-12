@@ -30,6 +30,7 @@ const PERSISTENT_CACHE_SRC = fs.readFileSync(path.join(__dirname, '../src/popup/
 
 function makeSandbox(services = {}) {
   const ttsLog = [];
+  const streamLog = [];
   const chrome = {
     runtime: {
       onMessage: { addListener() {} },
@@ -43,6 +44,112 @@ function makeSandbox(services = {}) {
             duration_seconds: 2.5,
             request_id: 'req-123',
           });
+        }
+        if (msg.type === 'TTS_STREAM') {
+          streamLog.push({ text: msg.text });
+          return Promise.resolve({ ok: true, duration: 2.5, chunks: 5 });
+        }
+        return Promise.resolve({ ok: false, error: `unknown ${msg.type}` });
+      },
+    },
+    storage: {
+      local: {
+        get(_keys, cb) { cb({ mode: 'auto', language: 'te-IN', ttsBackend: 'sarvam', ducking: 10 }); },
+      },
+      onChanged: { addListener() {} },
+    },
+  };
+
+  class MockAudio {
+    constructor(url) {
+      this._blobUrl = url;
+      this.preload = 'auto';
+      this.preservesPitch = true;
+      this.playbackRate = 1;
+      this.currentTime = 0;
+      this.duration = 1;
+      this.paused = true;
+      this.onended = null;
+      this.onerror = null;
+    }
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+  }
+
+  // Mock AudioPlayoutNode to avoid loading real implementation (which needs Web Audio API)
+  class MockAudioPlayoutNode {
+    constructor() {
+      this.push = () => {};
+      this.clear = () => {};
+      this.duck = () => {};
+      this.unduck = () => {};
+    }
+  }
+
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    chrome,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    RegExp,
+    Error,
+    Uint8Array,
+    URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} },
+    Blob: class Blob { constructor(parts) { this.parts = parts; } },
+    atob: (v) => Buffer.from(v, 'base64').toString('binary'),
+    Audio: MockAudio,
+    AudioPlayoutNode: MockAudioPlayoutNode,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.module = { exports: {} };
+  vm.createContext(sandbox);
+
+  // Load PersistentCache first (needed by SyncController constructor)
+  vm.runInContext(PERSISTENT_CACHE_SRC, sandbox, { filename: 'persistent_cache.js' });
+
+  // Load TranscriptController first (as manifest content_scripts ordering does),
+  // then sync_controller.js which detects it as a window global.
+  vm.runInContext(TC_SRC, sandbox, { filename: 'transcript_controller.js' });
+  vm.runInContext(SYNC_SRC, sandbox, { filename: 'sync_controller.js' });
+
+  const controller = sandbox.window.__aakashvani;
+  return { sandbox, controller, ttsLog, streamLog, chrome };
+}
+
+function makeSandboxWithPiper() {
+  const ttsLog = [];
+  const streamLog = [];
+  const chrome = {
+    runtime: {
+      onMessage: { addListener() {} },
+      sendMessage(msg) {
+        if (msg.type === 'TRANSLATE') return Promise.resolve({ ok: true, translated: `T:${msg.text}` });
+        if (msg.type === 'TTS_ONLY') {
+          ttsLog.push({ text: msg.text, backend: msg.backend });
+          return Promise.resolve({
+            ok: true,
+            audio: Buffer.from('RIFF-mock-audio').toString('base64'),
+            duration_seconds: 2.5,
+            request_id: 'req-123',
+          });
+        }
+        if (msg.type === 'TTS_STREAM') {
+          streamLog.push({ text: msg.text });
+          return Promise.resolve({ ok: true, duration: 2.5, chunks: 5 });
         }
         return Promise.resolve({ ok: false, error: `unknown ${msg.type}` });
       },
@@ -71,6 +178,15 @@ function makeSandbox(services = {}) {
     pause() { this.paused = true; }
   }
 
+  class MockAudioPlayoutNode {
+    constructor() {
+      this.push = () => {};
+      this.clear = () => {};
+      this.duck = () => {};
+      this.unduck = () => {};
+    }
+  }
+
   const sandbox = {
     console: { log() {}, warn() {}, error() {} },
     chrome,
@@ -96,22 +212,19 @@ function makeSandbox(services = {}) {
     Blob: class Blob { constructor(parts) { this.parts = parts; } },
     atob: (v) => Buffer.from(v, 'base64').toString('binary'),
     Audio: MockAudio,
+    AudioPlayoutNode: MockAudioPlayoutNode,
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   sandbox.module = { exports: {} };
   vm.createContext(sandbox);
 
-  // Load PersistentCache first (needed by SyncController constructor)
   vm.runInContext(PERSISTENT_CACHE_SRC, sandbox, { filename: 'persistent_cache.js' });
-
-  // Load TranscriptController first (as manifest content_scripts ordering does),
-  // then sync_controller.js which detects it as a window global.
   vm.runInContext(TC_SRC, sandbox, { filename: 'transcript_controller.js' });
   vm.runInContext(SYNC_SRC, sandbox, { filename: 'sync_controller.js' });
 
   const controller = sandbox.window.__aakashvani;
-  return { sandbox, controller, ttsLog, chrome };
+  return { sandbox, controller, ttsLog, streamLog, chrome };
 }
 
 // Build a realistic Phase-2 segment object (what TranscriptController.reconcile
@@ -168,12 +281,21 @@ async function run() {
   // ================================================================
   section('Provider metadata: TTS request carries resolved backend');
   {
+    // Test Sarvam (non-streaming) path
     const { controller, ttsLog } = makeSandbox();
     const tc = controller.transcriptController;
     const segment = makeSegment(tc);
     await controller.processLine(segment, controller._generation);
-    assertEq(ttsLog.length, 1, 'one TTS request');
-    assertEq(ttsLog[0].backend, 'piper', 'backend resolved from settings');
+    assertEq(ttsLog.length, 1, 'one TTS request for sarvam');
+    assertEq(ttsLog[0].backend, 'sarvam', 'backend resolved from settings (sarvam)');
+    
+    // Test Piper (streaming) path
+    const { controller: controller2, ttsLog: ttsLog2, streamLog } = makeSandboxWithPiper();
+    const tc2 = controller2.transcriptController;
+    const segment2 = makeSegment(tc2);
+    await controller2.processLine(segment2, controller2._generation);
+    assertEq(streamLog.length, 1, 'one TTS_STREAM request for piper');
+    assertEq(ttsLog2.length, 0, 'no TTS_ONLY request for piper streaming');
   }
 
   // ================================================================

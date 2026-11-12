@@ -171,7 +171,7 @@ function createEnv(options = {}) {
     storage: {
       local: {
         get(_keys, cb) {
-          cb({ mode: 'auto', language: 'te-IN', ttsBackend: 'piper', ducking: 1, ...(options.settings || {}) });
+          cb({ mode: 'auto', language: 'te-IN', ttsBackend: 'sarvam', ducking: 1, ...(options.settings || {}) });
         },
       },
       onChanged: { addListener() {} },
