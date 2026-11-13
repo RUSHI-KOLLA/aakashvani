@@ -701,6 +701,11 @@ class SyncController {
     this._playout = null;
     this._initPlayout();
 
+    // Track concurrent Piper streams so the original video is ducked while any
+    // stream is active (restored only when the last one finishes). Prevents the
+    // original voice from playing over the dub ("double voice").
+    this._activeStreams = 0;
+
     // Telemetry: periodic buffer health sampling (every 5s)
     this._telemetryTimer = setInterval(() => this._sampleBufferHealth(), 5000);
 
@@ -1577,6 +1582,12 @@ class SyncController {
         return null;
       }
       
+      // Duck the original video while this stream plays (restored on TTS_STREAM_END).
+      // Uses scheduler.duck (video.volume) only — do NOT call this.duck(), which
+      // would also lower the playout gain and silence the dub itself.
+      if (this._activeStreams === 0) this.scheduler.duck(true);
+      this._activeStreams++;
+      
       // Lifecycle: synthesizing → queued (streaming)
       if (caption.seq !== undefined && this.transcriptController) {
         this.transcriptController.markSynthesizing(caption.id);
@@ -1670,6 +1681,9 @@ class SyncController {
             text: item.translated,
             language: lang,
           });
+          // Duck original while this stream plays
+          if (this._activeStreams === 0) this.scheduler.duck(true);
+          this._activeStreams++;
           // Streaming doesn't return audioBase64; scheduler not used for streaming
           // Mark as queued for transcript controller
           if (item.caption.seq !== undefined && this.transcriptController) {
@@ -1742,6 +1756,9 @@ class SyncController {
     console.log('[AakashVani] Streaming TTS completed:', msg.chunkCount, 'chunks,', msg.totalDuration.toFixed(2), 's');
     // AudioPlayoutNode handles cleanup internally; we just log completion
     // The JitterBuffer will drain naturally as chunks are played
+    // Restore original video volume once all streams have finished.
+    if (this._activeStreams > 0) this._activeStreams--;
+    if (this._activeStreams === 0) this.scheduler.duck(false);
   }
 
   // ---- P1-5: Invalidate stale TTS for a caption ID (correction arrived) ----
@@ -1828,6 +1845,9 @@ class SyncController {
     }
     this.queue = [];
     this._checkpointBuffer = [];
+    // Cancel any in-flight streams from the previous generation.
+    this._activeStreams = 0;
+    this.scheduler.duck(false);
     this._translationCache.clear();
     this._ttsCache.clear();
     // Clear persistent caches as well
