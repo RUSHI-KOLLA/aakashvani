@@ -701,10 +701,11 @@ class SyncController {
     this._playout = null;
     this._initPlayout();
 
-    // Track concurrent Piper streams so the original video is ducked while any
-    // stream is active (restored only when the last one finishes). Prevents the
-    // original voice from playing over the dub ("double voice").
-    this._activeStreams = 0;
+    // Original-video ducking is driven by AudioPlayoutNode playback activity
+    // (see _syncOriginalDuck). _originalDucked tracks whether we've lowered the
+    // original video's volume; _drainTimer polls until the playout drains.
+    this._originalDucked = false;
+    this._drainTimer = null;
 
     // Telemetry: periodic buffer health sampling (every 5s)
     this._telemetryTimer = setInterval(() => this._sampleBufferHealth(), 5000);
@@ -1582,11 +1583,11 @@ class SyncController {
         return null;
       }
       
-      // Duck the original video while this stream plays (restored on TTS_STREAM_END).
-      // Uses scheduler.duck (video.volume) only — do NOT call this.duck(), which
-      // would also lower the playout gain and silence the dub itself.
-      if (this._activeStreams === 0) this.scheduler.duck(true);
-      this._activeStreams++;
+      // NOTE: do NOT duck here. This await resolves only AFTER the stream ends
+      // (chunks + TTS_STREAM_END are delivered first), so ducking here is too
+      // late — the dub has already played over the original. Ducking is driven
+      // by AudioPlayoutNode playback activity in _playStreamingTtsChunk /
+      // _finalizeStreamingTts instead.
       
       // Lifecycle: synthesizing → queued (streaming)
       if (caption.seq !== undefined && this.transcriptController) {
@@ -1681,9 +1682,7 @@ class SyncController {
             text: item.translated,
             language: lang,
           });
-          // Duck original while this stream plays
-          if (this._activeStreams === 0) this.scheduler.duck(true);
-          this._activeStreams++;
+          // NOTE: ducking is driven by playout activity (see _playStreamingTtsChunk).
           // Streaming doesn't return audioBase64; scheduler not used for streaming
           // Mark as queued for transcript controller
           if (item.caption.seq !== undefined && this.transcriptController) {
@@ -1750,15 +1749,53 @@ class SyncController {
     } catch (e) {
       console.error('[AakashVani] AudioPlayoutNode push failed:', e);
     }
+
+    // Duck the original video now that dub audio is actually buffered/playing.
+    this._syncOriginalDuck();
   }
 
   _finalizeStreamingTts(msg) {
     console.log('[AakashVani] Streaming TTS completed:', msg.chunkCount, 'chunks,', msg.totalDuration.toFixed(2), 's');
-    // AudioPlayoutNode handles cleanup internally; we just log completion
-    // The JitterBuffer will drain naturally as chunks are played
-    // Restore original video volume once all streams have finished.
-    if (this._activeStreams > 0) this._activeStreams--;
-    if (this._activeStreams === 0) this.scheduler.duck(false);
+    // The playout still holds buffered chunks that must drain before we can
+    // restore the original video volume — _syncOriginalDuck handles that.
+    this._syncOriginalDuck();
+  }
+
+  // ---- Original-video ducking tied to AudioPlayoutNode playback ----
+  // The dub plays through AudioPlayoutNode (Piper streaming). The original
+  // video must be ducked exactly while the playout has audible audio, and
+  // restored once it drains. Called on every chunk and on stream end.
+  _syncOriginalDuck() {
+    if (!this._playout) return;
+    let active;
+    try {
+      const st = this._playout.getState();
+      active = st.scheduledSources > 0 || st.jitterBuffer.depth > 0;
+    } catch (_) {
+      active = false;
+    }
+
+    if (active && !this._originalDucked) {
+      this.scheduler.duck(true);
+      this._originalDucked = true;
+    } else if (!active && this._originalDucked) {
+      this.scheduler.duck(false);
+      this._originalDucked = false;
+    }
+
+    // Keep watching for drain while audio is still buffered/playing.
+    if (active && !this._drainTimer) {
+      this._drainTimer = setInterval(() => this._syncOriginalDuck(), 300);
+    } else if (!active && this._drainTimer) {
+      this._stopDrainWatch();
+    }
+  }
+
+  _stopDrainWatch() {
+    if (this._drainTimer) {
+      clearInterval(this._drainTimer);
+      this._drainTimer = null;
+    }
   }
 
   // ---- P1-5: Invalidate stale TTS for a caption ID (correction arrived) ----
@@ -1845,9 +1882,12 @@ class SyncController {
     }
     this.queue = [];
     this._checkpointBuffer = [];
-    // Cancel any in-flight streams from the previous generation.
-    this._activeStreams = 0;
-    this.scheduler.duck(false);
+    // Stop any original-video ducking tied to streaming playback.
+    this._stopDrainWatch();
+    if (this._originalDucked) {
+      this.scheduler.duck(false);
+      this._originalDucked = false;
+    }
     this._translationCache.clear();
     this._ttsCache.clear();
     // Clear persistent caches as well

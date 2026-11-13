@@ -91,6 +91,11 @@ function makeSandbox(services = {}) {
       this.clear = () => {};
       this.duck = () => {};
       this.unduck = () => {};
+      // Simulate playout activity: active while pushed chunks are pending.
+      this.getState = () => ({
+        scheduledSources: this.pushLog.length,
+        jitterBuffer: { depth: this.pushLog.length },
+      });
     }
   }
 
@@ -196,6 +201,11 @@ function makeSandboxWithPiper() {
       this.clear = () => {};
       this.duck = () => {};
       this.unduck = () => {};
+      // Simulate playout activity: active while pushed chunks are pending.
+      this.getState = () => ({
+        scheduledSources: this.pushLog.length,
+        jitterBuffer: { depth: this.pushLog.length },
+      });
     }
   }
 
@@ -415,6 +425,35 @@ async function run() {
       'Piper streaming chunk pushed to AudioPlayoutNode exactly once');
     assertEq(controller._playout.pushLog[0].sampleRate, 22050, 'chunk sampleRate passed through');
     assertEq(controller._playout.pushLog[0].channels, 1, 'chunk channels passed through');
+  }
+
+  // ================================================================
+  section('Double-voice regression: original video ducked during Piper streaming');
+  {
+    // Bug: ducking was triggered after `await TTS_STREAM` resolves — but that
+    // await resolves AFTER the stream ends (chunks + TTS_STREAM_END arrive
+    // first), so the original video stayed at full volume while the dub played.
+    // Now ducking is driven by AudioPlayoutNode playback activity on each chunk.
+    const { controller, messageListeners } = makeSandboxWithPiper();
+    const video = { volume: 1 };
+    controller.video = video;
+    controller.scheduler.video = video;
+
+    // Chunk arrives -> playout becomes active -> original must duck.
+    for (const fn of messageListeners) {
+      fn({ type: 'TTS_STREAM_CHUNK', pcm16: [1, 2, 3, 4], sampleRate: 22050, channels: 1 });
+    }
+    assert(video.volume < 1, `original video ducked during streaming (got volume=${video.volume})`);
+
+    // processLine (Piper) must NOT itself have ducked before any chunk arrived.
+    // (Covered indirectly: ducking only happens after a chunk is pushed.)
+
+    // Playout drains -> restore original volume.
+    controller._playout.pushLog.length = 0;
+    for (const fn of messageListeners) {
+      fn({ type: 'TTS_STREAM_END', totalDuration: 1.2, chunkCount: 1 });
+    }
+    assertEq(video.volume, 1, 'original video volume restored after playout drains');
   }
 
   console.log(`\n${'='.repeat(60)}`);
