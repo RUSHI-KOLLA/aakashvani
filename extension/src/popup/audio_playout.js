@@ -3,11 +3,16 @@
 // Graph: AudioBufferSourceNode → GainNode → Destination (NEVER direct to destination)
 // 30ms linear ramps on GainNode.gain at chunk boundaries and on duck().
 
-// In Node.js tests, require JitterBuffer. In browser, use global window.JitterBuffer loaded via manifest ordering (jitter_buffer.js first).
-// No local 'let JitterBuffer' in browser — it would shadow window.JitterBuffer from jitter_buffer.js.
-if (typeof module !== 'undefined' && module.exports) {
-  var JitterBuffer = require('./jitter_buffer.js').JitterBuffer;
-}
+// In Node.js tests, require JitterBuffer. In browser, use the global class binding
+// created by jitter_buffer.js (loaded first via manifest ordering).
+// IMPORTANT: do NOT declare `var JitterBuffer` here, even inside this if-block —
+// `var` hoists to script scope, colliding with the lexical `class JitterBuffer`
+// binding from jitter_buffer.js in the same Chrome isolated world
+// → "Identifier 'JitterBuffer' has already been declared" SyntaxError at parse time,
+// which kills this whole file (AudioPlayoutNode never loads → captions fail).
+const JitterBufferImpl = (typeof module !== 'undefined' && module.exports)
+  ? require('./jitter_buffer.js').JitterBuffer
+  : JitterBuffer;
 
 /**
  * AudioPlayoutNode — manages Web Audio playout with jitter absorption and pop prevention.
@@ -43,7 +48,7 @@ class AudioPlayoutNode {
     this._gainNode.connect(this._audioContext.destination);
     
     // Internal JitterBuffer for scheduling decisions
-    this._jitterBuffer = new JitterBuffer();
+    this._jitterBuffer = new JitterBufferImpl();
     
     // Track scheduled sources for cleanup
     this._scheduledSources = [];
@@ -386,8 +391,7 @@ class AudioPlayoutNode {
 
 // Export for both Node.js (tests) and browser
 if (typeof module !== 'undefined' && module.exports) {
-  // JitterBuffer already required at top of file
-  module.exports = { AudioPlayoutNode, JitterBuffer };
+  module.exports = { AudioPlayoutNode, JitterBuffer: JitterBufferImpl };
 } else if (typeof window !== 'undefined') {
   // In browser, JitterBuffer is already global from jitter_buffer.js
   window.AudioPlayoutNode = AudioPlayoutNode;
