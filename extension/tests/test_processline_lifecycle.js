@@ -311,13 +311,16 @@ async function run() {
     assertEq(ttsLog.length, 1, 'one TTS request for sarvam');
     assertEq(ttsLog[0].backend, 'sarvam', 'backend resolved from settings (sarvam)');
     
-    // Test Piper (streaming) path
+    // Test Piper path. Piper now routes through the SAME non-streaming
+    // TTS_ONLY → TimelineScheduler path as Sarvam (the streaming FIFO caused
+    // double-voice overlap), so it issues TTS_ONLY with backend=piper.
     const { controller: controller2, ttsLog: ttsLog2, streamLog } = makeSandboxWithPiper();
     const tc2 = controller2.transcriptController;
     const segment2 = makeSegment(tc2);
     await controller2.processLine(segment2, controller2._generation);
-    assertEq(streamLog.length, 1, 'one TTS_STREAM request for piper');
-    assertEq(ttsLog2.length, 0, 'no TTS_ONLY request for piper streaming');
+    assertEq(ttsLog2.length, 1, 'one TTS_ONLY request for piper');
+    assertEq(ttsLog2[0].backend, 'piper', 'backend resolved from settings (piper)');
+    assertEq(streamLog.length, 0, 'no TTS_STREAM request (Piper no longer streams)');
   }
 
   // ================================================================
@@ -413,8 +416,9 @@ async function run() {
   // ================================================================
   section('Double-voice regression: Piper streaming chunks DO play via AudioPlayoutNode');
   {
-    // Guard against over-correction: the Piper streaming path legitimately
-    // plays through AudioPlayoutNode (single path, no scheduler audio element).
+    // Guard against over-correction: the TTS_STREAM_CHUNK handler (retained for
+    // compatibility; Piper no longer dispatches streams — see processLine) must
+    // still push each chunk to AudioPlayoutNode exactly once.
     const { controller, messageListeners } = makeSandboxWithPiper();
     assert(messageListeners.length > 0, 'message listener registered by SyncController');
 

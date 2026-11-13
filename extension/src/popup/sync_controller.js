@@ -875,13 +875,14 @@ class SyncController {
       };
       // Speculative translation: start translate+TTS on growth (new words observed)
       // to pipeline latency. Audio is cached in _ttsCache and used on commit.
-      // Only applies to non-streaming backends (Sarvam) since streaming (Piper)
-      // doesn't produce a cacheable base64 blob.
+      // Only applies to non-streaming backends (Sarvam).
       this.transcriptController.onSpeculativeTranslate = async (text, caption) => {
         if (!text || !caption) return;
         const backend = this.settings.ttsBackend || 'piper';
         
-        // Skip speculative TTS for streaming backend (Piper) - no cacheable audio blob
+        // Skip speculative TTS for Piper (pre-existing behavior — its cache key
+        // uses the raw uncommitted text, so hits are unreliable; re-enabling it
+        // would add CPU-bound Piper load for little benefit).
         if (backend === 'piper') return;
         
         const cacheKey = `${text}|${this.settings.language || 'te-IN'}|${backend}`;
@@ -1560,46 +1561,21 @@ class SyncController {
     // both markTranslating metadata and the TTS cache key).
     const backend = this.settings.ttsBackend || 'piper';
 
+    // Dual-engine routing:
+    // Both Piper and Sarvam use the TTS_ONLY → TimelineScheduler path below.
+    // Commit 2fa57b5 previously routed Piper to a streaming AudioPlayoutNode
+    // FIFO, but that path had no video-time gating: multiple captions fired
+    // concurrent TTS_STREAMs whose chunks interleaved in one shared buffer,
+    // so two dubbed sentences played at once ("double voice"). The scheduler
+    // plays one segment at a time at its synced targetStart, drops late ones,
+    // and ducks the original — reusing it here fixes the overlap.
+
     // Lifecycle: committed → translating
     if (caption.seq !== undefined && this.transcriptController) {
       this.transcriptController.markTranslating(caption.id, backend);
     }
 
-    // Dual-engine routing (Task 4.5):
-    // - Piper (piper) → TTS_STREAM streaming path
-    // - Sarvam (sarvam) → TTS_ONLY non-streaming path with JitterBuffer emulation
-    if (backend === 'piper') {
-      // Streaming TTS for Piper: fire-and-forget, chunks arrive via TTS_STREAM_CHUNK
-      // and are played through AudioPlayoutNode. Returns streaming indicator.
-      try {
-        await chrome.runtime.sendMessage({
-          type: 'TTS_STREAM',
-          text: translated,
-          language: lang,
-        });
-      } catch (e) {
-        if (genAtStart !== undefined && genAtStart !== this._generation) return null;
-        console.warn(`[AakashVani] TTS_STREAM transport error:`, e.message);
-        return null;
-      }
-      
-      // NOTE: do NOT duck here. This await resolves only AFTER the stream ends
-      // (chunks + TTS_STREAM_END are delivered first), so ducking here is too
-      // late — the dub has already played over the original. Ducking is driven
-      // by AudioPlayoutNode playback activity in _playStreamingTtsChunk /
-      // _finalizeStreamingTts instead.
-      
-      // Lifecycle: synthesizing → queued (streaming)
-      if (caption.seq !== undefined && this.transcriptController) {
-        this.transcriptController.markSynthesizing(caption.id);
-        // For streaming, we don't have audioBase64 yet; mark as queued with streaming flag
-        this.transcriptController.markQueued(caption.id, null, null, null, { streaming: true });
-      }
-
-      return { streaming: true, backend: 'piper' };
-    }
-
-    // Sarvam (non-streaming) path with JitterBuffer emulation
+    // Non-streaming TTS path (both Piper and Sarvam) with JitterBuffer emulation
     // C3: Check TTS cache — key includes backend/provider so Piper and Sarvam
     // audio for the same text+lang never collide.
     const ttsCacheKey = `${translated}|${lang}|${backend}`;
@@ -1649,12 +1625,12 @@ class SyncController {
       await this._persistentTtsCache.set(ttsCacheKey, audioBase64);
     }
 
-    // NOTE: Sarvam audio plays ONLY through the legacy TimelineScheduler
-    // (scheduler.addSegment below → video-synced <audio> playback).
+    // NOTE: Both backends' audio plays ONLY through the TimelineScheduler
+    // (scheduler.addSegment below → video-synced <audio> playback, one segment
+    // at a time, original ducked while speaking).
     // Do NOT also push it into AudioPlayoutNode here — AudioPlayoutNode schedules
     // pushed chunks immediately (jitterReady() is true at depth>=1), so pushing
     // AND returning audioBase64 for addSegment plays the same dub TWICE ("double voice").
-    // AudioPlayoutNode is the single playback path for Piper streaming only.
 
     // Lifecycle: synthesizing → queued
     if (caption.seq !== undefined && this.transcriptController) {
@@ -1675,29 +1651,15 @@ class SyncController {
         const backend = this.settings.ttsBackend || 'piper';
         const lang = this.settings.language || 'te-IN';
         
-        if (backend === 'piper') {
-          // For Piper, use streaming TTS
-          await chrome.runtime.sendMessage({
-            type: 'TTS_STREAM',
-            text: item.translated,
-            language: lang,
-          });
-          // NOTE: ducking is driven by playout activity (see _playStreamingTtsChunk).
-          // Streaming doesn't return audioBase64; scheduler not used for streaming
-          // Mark as queued for transcript controller
-          if (item.caption.seq !== undefined && this.transcriptController) {
-            this.transcriptController.markQueued(item.caption.id, null, null, null, { streaming: true });
-            this.transcriptController.markPlaying(item.caption.id);
-          }
-        } else {
-          // For Sarvam, use non-streaming TTS
-          const tts = await chrome.runtime.sendMessage({ type: 'TTS_ONLY', text: item.translated, language: lang, backend, apiKey: this.settings.apiKey || '' });
-          if (tts && tts.ok && item.genAtStart === this._generation) {
-            await this.scheduler.addSegment(item.caption, tts.audio);
-            this.scheduler.tick();
-            // Sarvam plays ONLY via the scheduler (see NOTE in processLine) —
-            // do not also push into AudioPlayoutNode (would double-play the dub).
-          }
+        // Both backends use non-streaming TTS → TimelineScheduler (see processLine).
+        // (Piper previously used TTS_STREAM here, which caused the double-voice
+        // overlap — routed back to the scheduler.)
+        const tts = await chrome.runtime.sendMessage({ type: 'TTS_ONLY', text: item.translated, language: lang, backend, apiKey: this.settings.apiKey || '' });
+        if (tts && tts.ok && item.genAtStart === this._generation) {
+          await this.scheduler.addSegment(item.caption, tts.audio);
+          this.scheduler.tick();
+          // Audio plays ONLY via the scheduler (video-synced, one-at-a-time,
+          // ducks the original) — never also push into AudioPlayoutNode.
         }
       } catch (e) {
         console.warn(`[AakashVani] checkpoint buffer retry failed:`, e.message);
