@@ -1637,20 +1637,12 @@ class SyncController {
       await this._persistentTtsCache.set(ttsCacheKey, audioBase64);
     }
 
-    // JitterBuffer emulation for Sarvam: decode base64 and push as single chunk
-    // to AudioPlayoutNode for consistent playback path (Task 4.5)
-    if (this._playout && audioBase64) {
-      try {
-        const pcm16 = this._decodeBase64ToPcm16(audioBase64);
-        // Estimate duration from base64 (WAV header parsing would be more accurate)
-        // For now, use cached duration or estimate
-        const duration = ttsDuration || (pcm16.length / 2 / 22050); // approximate
-        this._playout.push(pcm16, duration, 22050, 1);
-        console.log('[AakashVani] Sarvam audio pushed to AudioPlayoutNode (JitterBuffer emulation)');
-      } catch (e) {
-        console.warn('[AakashVani] Failed to push Sarvam audio to AudioPlayoutNode:', e.message);
-      }
-    }
+    // NOTE: Sarvam audio plays ONLY through the legacy TimelineScheduler
+    // (scheduler.addSegment below → video-synced <audio> playback).
+    // Do NOT also push it into AudioPlayoutNode here — AudioPlayoutNode schedules
+    // pushed chunks immediately (jitterReady() is true at depth>=1), so pushing
+    // AND returning audioBase64 for addSegment plays the same dub TWICE ("double voice").
+    // AudioPlayoutNode is the single playback path for Piper streaming only.
 
     // Lifecycle: synthesizing → queued
     if (caption.seq !== undefined && this.transcriptController) {
@@ -1659,43 +1651,6 @@ class SyncController {
     }
 
     return { audioBase64, durationSeconds: ttsDuration, requestId: ttsRequestId };
-  }
-
-  /**
-   * Decode base64 WAV to raw PCM16 Uint8Array.
-   * Assumes 16-bit PCM WAV format (standard for our TTS backends).
-   * @param {string} base64 - Base64 encoded WAV audio
-   * @returns {Uint8Array} Raw PCM16 data
-   */
-  _decodeBase64ToPcm16(base64) {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    
-    // Parse WAV header to find data chunk
-    // WAV header: RIFF (4) + size (4) + WAVE (4) + fmt (4) + fmtSize (4) + fmtData + data (4) + dataSize (4) + data
-    const view = new DataView(bytes.buffer);
-    
-    // Verify RIFF/WAVE
-    if (view.getUint32(0, false) !== 0x52494646 || // 'RIFF'
-        view.getUint32(8, false) !== 0x57415645) {  // 'WAVE'
-      throw new Error('Invalid WAV format');
-    }
-    
-    // Find 'data' chunk
-    let offset = 12; // After RIFF header
-    while (offset < bytes.length - 8) {
-      const chunkId = view.getUint32(offset, false);
-      const chunkSize = view.getUint32(offset + 4, true); // LE
-      if (chunkId === 0x64617461) { // 'data'
-        return bytes.slice(offset + 8, offset + 8 + chunkSize);
-      }
-      offset += 8 + chunkSize;
-    }
-    
-    throw new Error('WAV data chunk not found');
   }
 
   // ---- P1-7: Retry buffered captions when checkpoint becomes ready ----
@@ -1727,16 +1682,8 @@ class SyncController {
           if (tts && tts.ok && item.genAtStart === this._generation) {
             await this.scheduler.addSegment(item.caption, tts.audio);
             this.scheduler.tick();
-            // Also push to AudioPlayoutNode for JitterBuffer emulation
-            if (this._playout && tts.audio) {
-              try {
-                const pcm16 = this._decodeBase64ToPcm16(tts.audio);
-                const duration = tts.duration_seconds || (pcm16.length / 2 / 22050);
-                this._playout.push(pcm16, duration, 22050, 1);
-              } catch (e) {
-                console.warn('[AakashVani] Failed to push checkpoint Sarvam audio to AudioPlayoutNode:', e.message);
-              }
-            }
+            // Sarvam plays ONLY via the scheduler (see NOTE in processLine) —
+            // do not also push into AudioPlayoutNode (would double-play the dub).
           }
         }
       } catch (e) {

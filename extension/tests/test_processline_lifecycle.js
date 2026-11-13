@@ -6,6 +6,9 @@
 //     applied to TranscriptController segments during processLine
 //   - pumpPipeline markPlaying + scheduler onSegmentCompleted→markCompleted wiring
 //   - flush() must reset TranscriptController state (seek/navigation)
+//   - Double-voice regression: Sarvam audio must play ONLY via TimelineScheduler
+//     (never also pushed into AudioPlayoutNode), while Piper streaming chunks
+//     must still play via AudioPlayoutNode.
 //
 // Run: node extension/tests/test_processline_lifecycle.js
 
@@ -76,10 +79,15 @@ function makeSandbox(services = {}) {
     pause() { this.paused = true; }
   }
 
-  // Mock AudioPlayoutNode to avoid loading real implementation (which needs Web Audio API)
+  // Mock AudioPlayoutNode to avoid loading real implementation (which needs Web Audio API).
+  // Records push() calls — the double-voice regression test asserts Sarvam audio
+  // never reaches AudioPlayoutNode (it must play only via the TimelineScheduler).
   class MockAudioPlayoutNode {
     constructor() {
-      this.push = () => {};
+      this.pushLog = [];
+      this.push = (pcm16, duration, sampleRate, channels) => {
+        this.pushLog.push({ bytes: pcm16.length, duration, sampleRate, channels });
+      };
       this.clear = () => {};
       this.duck = () => {};
       this.unduck = () => {};
@@ -133,9 +141,10 @@ function makeSandbox(services = {}) {
 function makeSandboxWithPiper() {
   const ttsLog = [];
   const streamLog = [];
+  const messageListeners = [];
   const chrome = {
     runtime: {
-      onMessage: { addListener() {} },
+      onMessage: { addListener(fn) { messageListeners.push(fn); } },
       sendMessage(msg) {
         if (msg.type === 'TRANSLATE') return Promise.resolve({ ok: true, translated: `T:${msg.text}` });
         if (msg.type === 'TTS_ONLY') {
@@ -180,7 +189,10 @@ function makeSandboxWithPiper() {
 
   class MockAudioPlayoutNode {
     constructor() {
-      this.push = () => {};
+      this.pushLog = [];
+      this.push = (pcm16, duration, sampleRate, channels) => {
+        this.pushLog.push({ bytes: pcm16.length, duration, sampleRate, channels });
+      };
       this.clear = () => {};
       this.duck = () => {};
       this.unduck = () => {};
@@ -224,7 +236,7 @@ function makeSandboxWithPiper() {
   vm.runInContext(SYNC_SRC, sandbox, { filename: 'sync_controller.js' });
 
   const controller = sandbox.window.__aakashvani;
-  return { sandbox, controller, ttsLog, streamLog, chrome };
+  return { sandbox, controller, ttsLog, streamLog, chrome, messageListeners };
 }
 
 // Build a realistic Phase-2 segment object (what TranscriptController.reconcile
@@ -355,6 +367,54 @@ async function run() {
     const result = await controller.processLine('plain text line', controller._generation);
     assert(result && result.audioBase64, 'legacy string caption still produces audio');
     assertEq(ttsLog.length, 1, 'TTS requested for legacy caption');
+  }
+
+  // ================================================================
+  section('Double-voice regression: Sarvam audio plays ONLY via TimelineScheduler');
+  {
+    // Bug history: processLine() pushed Sarvam audio into AudioPlayoutNode AND
+    // returned audioBase64, which pumpPipeline() gave to scheduler.addSegment().
+    // AudioPlayoutNode schedules pushed chunks immediately (jitterReady() is true
+    // at depth >= 1), so the same dub was played twice — "double voice".
+    const { controller } = makeSandbox();
+    const tc = controller.transcriptController;
+    const segment = makeSegment(tc);
+
+    const result = await controller.processLine(segment, controller._generation);
+    assert(result && result.audioBase64, 'Sarvam processLine returns audioBase64');
+    assertEq(controller._playout.pushLog.length, 0,
+      'Sarvam audio must NOT be pushed to AudioPlayoutNode (would double-play)');
+
+    // The scheduler path must still receive the audio exactly once.
+    // (Fresh controller so the pipeline runs the caption once, not twice.)
+    const { controller: c2 } = makeSandbox();
+    const tc2 = c2.transcriptController;
+    const segment2 = makeSegment(tc2);
+    c2.queue.push(segment2);
+    c2.video = null; // scheduler.tick no-ops safely
+    c2.pumpPipeline();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assertEq(c2.scheduler.segments.length, 1,
+      'Sarvam audio handed to TimelineScheduler exactly once (single playback path)');
+    assertEq(c2._playout.pushLog.length, 0,
+      'AudioPlayoutNode still untouched after pumpPipeline');
+  }
+
+  // ================================================================
+  section('Double-voice regression: Piper streaming chunks DO play via AudioPlayoutNode');
+  {
+    // Guard against over-correction: the Piper streaming path legitimately
+    // plays through AudioPlayoutNode (single path, no scheduler audio element).
+    const { controller, messageListeners } = makeSandboxWithPiper();
+    assert(messageListeners.length > 0, 'message listener registered by SyncController');
+
+    const chunk = { type: 'TTS_STREAM_CHUNK', pcm16: [1, 2, 3, 4], sampleRate: 22050, channels: 1 };
+    for (const fn of messageListeners) fn(chunk);
+
+    assertEq(controller._playout.pushLog.length, 1,
+      'Piper streaming chunk pushed to AudioPlayoutNode exactly once');
+    assertEq(controller._playout.pushLog[0].sampleRate, 22050, 'chunk sampleRate passed through');
+    assertEq(controller._playout.pushLog[0].channels, 1, 'chunk channels passed through');
   }
 
   console.log(`\n${'='.repeat(60)}`);
