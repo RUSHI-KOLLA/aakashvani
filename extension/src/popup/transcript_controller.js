@@ -349,10 +349,29 @@ class TranscriptController {
       // New cue arrived: append its residual words to the pending text.
       // This accumulates fragments across sliding-window cues into larger phrases.
       // The stability timer continues (does NOT reset) so phrases can grow.
-      if (this.uncommitted && residualText) {
-        this.uncommitted = this.uncommitted + ' ' + residualText;
-      } else if (residualText) {
-        this.uncommitted = residualText;
+      // Compute the incremental residual: if there's already pending text from the
+      // previous cue (uncommitted not empty), check if this new cue is a continuation
+      // of the same speech (its text starts with all committed words AND there are
+      // committed words). If so, use the original residual (computed against committedPrefix)
+      // which correctly excludes committed words. But the residual may include words
+      // already in uncommitted (from previous observation of this same cue), so strip them.
+      // Otherwise, compute incremental residual against pending text (for genuine
+      // sliding-window cues where new cue overlaps with previous cue's tail).
+      let residualToAppend = residualText;
+      if (this.uncommitted) {
+        // residualWords is already committed-stripped. Strip any pending words
+        // that overlap its head (same-cue growth or a sliding-window re-show)
+        // so neither committed nor pending words are appended twice.
+        const overlap = Math.max(
+          _wordPrefixLen(pendingWords, residualWords),
+          _recentRunAnchor(pendingWords, residualWords),
+        );
+        residualToAppend = residualWords.slice(overlap).join(' ');
+      }
+      if (this.uncommitted && residualToAppend) {
+        this.uncommitted = this.uncommitted + ' ' + residualToAppend;
+      } else if (residualToAppend) {
+        this.uncommitted = residualToAppend;
         this.uncommittedFirstSeen = Date.now();
         this.uncommittedObservations = 1;
       }

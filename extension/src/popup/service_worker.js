@@ -29,12 +29,21 @@ function getYoutubeTabId() {
   return _youtubeTabId;
 }
 
+// Tabs the content script is allowed to run on (YouTube + local E2E fixture).
+function _isDubbingTabUrl(url) {
+  return typeof url === 'string' && (
+    url.includes('youtube.com') ||
+    url.includes('localhost:8080') ||
+    url.includes('127.0.0.1:8080')
+  );
+}
+
 async function getActiveYoutubeTab() {
   // Prefer the registered YouTube tab
   if (_youtubeTabId) {
     try {
       const tab = await chrome.tabs.get(_youtubeTabId);
-      if (tab && tab.url && tab.url.includes('youtube.com')) {
+      if (tab && tab.url && _isDubbingTabUrl(tab.url)) {
         return tab;
       }
     } catch (e) {
@@ -42,8 +51,8 @@ async function getActiveYoutubeTab() {
       _youtubeTabId = null;
     }
   }
-  // Fallback: find any YouTube tab
-  const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
+  // Fallback: find any YouTube tab (or the local E2E fixture page)
+  const tabs = await chrome.tabs.query({ url: ['https://www.youtube.com/*', 'http://localhost:8080/*', 'http://127.0.0.1:8080/*'] });
   if (tabs.length > 0) {
     _youtubeTabId = tabs[0].id;
     return tabs[0];
@@ -98,34 +107,60 @@ async function ensureOffscreenDocument(reasons = ['DOM_PARSER']) {
 }
 
 // ---- Route translation to offscreen document ----
-async function translateViaOffscreen(payload) {
+async function translateViaOffscreen(payload, retries = 2) {
   await ensureOffscreenDocument();
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('offscreen translate timeout (15s)')), 15000);
-    chrome.runtime.sendMessage({ type: 'EXECUTE_TRANSLATE', payload }, (response) => {
-      clearTimeout(timeout);
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      resolve(response);
-    });
-  });
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await new Promise((resolve, reject) => {
+        // The first local IndicTrans2 request may download the model; allow
+        // enough time for that one-time cost.
+        const timeout = setTimeout(() => reject(new Error('offscreen translate timeout (60s)')), 60000);
+        chrome.runtime.sendMessage({ type: 'EXECUTE_TRANSLATE', payload }, (response) => {
+          clearTimeout(timeout);
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          resolve(response);
+        });
+      });
+    } catch (e) {
+      const msg = String(e.message || e);
+      // Only a lost receiver is retryable. Timeouts and translation errors
+      // must surface immediately instead of blocking for ~3 minutes.
+      if (!msg.includes('Receiving end does not exist') || attempt === retries) throw e;
+      console.warn(`[AakashVani] offscreen document lost, recreating (attempt ${attempt + 1}/${retries})`);
+      try { await ensureOffscreenDocument(); } catch (_) {}
+      await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+    }
+  }
 }
 
 // ---- TTS (Piper ONNX + Sarvam AI Bulbul) ----
 async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '') {
   const engine = await getEngineUrl();
   const isPiper = backend === 'piper';
-  const path = isPiper ? '/api/v1/tts/piper' : '/api/v1/tts';
+  const isSarvam = backend === 'sarvam';
+  // Piper has no Kannada voice; route Kannada to the local Indic Tiny TTS model.
+  const isIndicTiny = isPiper && language === 'kn-IN';
+
+  // Choose the correct endpoint path
+  const path = isIndicTiny
+    ? '/api/v1/tts/indic'
+    : (isPiper ? '/api/v1/tts/piper' : '/api/v1/tts');
+
   const body = { text, target_lang: language || 'te-IN' };
+
   // Forward the Sarvam API key only when calling the Sarvam TTS endpoint.
   // The key is never logged and never echoed back to the client.
-  if (!isPiper && apiKey) {
+  if (isSarvam && apiKey) {
     body.sarvam_api_key = apiKey;
   }
+
+  // Cloud TTS can be slower than local ONNX, especially on a cold start.
+  const timeoutMs = isSarvam ? 30000 : 10000;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${engine}${path}`, {
       method: 'POST',
@@ -150,7 +185,7 @@ async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '') 
     return data;
   } catch (e) {
     clearTimeout(timeout);
-    if (e.name === 'AbortError') throw new Error('tts timeout (10s)');
+    if (e.name === 'AbortError') throw new Error(`tts timeout (${timeoutMs / 1000}s)`);
     throw e;
   }
 }
@@ -362,7 +397,7 @@ async function handleASRChunk(msg) {
 }
 
 // ---- Message router ----
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       const engine = await getEngineUrl();
@@ -393,14 +428,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // Prefer the message-passed key (from sync_controller, which reads
         // chrome.storage.local), falling back to the storage read here.
         const apiKey = msg.apiKey || settings.apiKey || '';
-        const tts = await synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey);
+        let tts;
+        try {
+          tts = await synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey);
+        } catch (e) {
+          const m = String(e.message || e);
+          // Only Sarvam auth failures should prompt for a key; local backends
+          // never use one, and a 401/403 in a response body is not auth.
+          if (msg.backend === 'sarvam' && (/^tts (401|403):/.test(m) || /invalid api key/i.test(m))) {
+            chrome.runtime.sendMessage({
+              type: 'AUTH_ERROR',
+              error: 'Sarvam TTS authentication failed — check your API key in the popup.',
+            }).catch(() => {});
+          }
+          throw e;
+        }
         // Forward provider metadata so the extension can verify which engine
         // generated each audio segment (no silent provider substitution).
+        // tts.mode is 'piper' | 'indic' | 'sarvam'; Sarvam's router sets
+        // provider explicitly, local backends are identified by mode.
+        const provider = tts.provider
+          || (tts.mode === 'sarvam' ? 'sarvam' : tts.mode === 'indic' ? 'indic' : 'piper');
         sendResponse({
           ok: true,
           audio: tts.audio_base64,
           duration: tts.duration_seconds,
-          provider: tts.provider || (tts.mode === 'sarvam' ? 'sarvam' : 'piper'),
+          provider,
           request_id: tts.request_id || null,
           language_code: tts.language_code || null,
         });
@@ -446,6 +499,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           setYoutubeTabId(sender.tab.id);
         }
         sendResponse({ ok: true });
+
+      } else if (msg.type === 'GET_METRICS_REPORT') {
+        // Metrics live in the content script (it owns the SyncController).
+        // Forward the request to the registered YouTube tab.
+        const tab = await getActiveYoutubeTab();
+        if (!tab || !tab.id) {
+          sendResponse({ ok: false, error: 'no youtube tab' });
+          return;
+        }
+        chrome.tabs.sendMessage(tab.id, { type: 'GET_METRICS_REPORT' }, (response) => {
+          if (chrome.runtime.lastError) {
+            sendResponse({ ok: false, error: chrome.runtime.lastError.message });
+            return;
+          }
+          sendResponse(response || { ok: false, error: 'no response from content script' });
+        });
 
       } else {
         sendResponse({ ok: false, error: `unknown message type ${msg.type}` });

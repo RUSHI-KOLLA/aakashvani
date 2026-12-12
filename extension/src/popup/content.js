@@ -9,7 +9,15 @@
   const controller = window.__aakashvani;
   if (!controller) { console.warn('[AakashVani] sync controller missing'); return; }
 
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === 'GET_METRICS_REPORT') {
+      try {
+        sendResponse(controller.getMetricsReport?.() || { error: 'metrics unavailable' });
+      } catch (e) {
+        sendResponse({ error: String(e.message || e) });
+      }
+      return false;
+    }
     if (msg.type === 'EDGE_UNAVAILABLE' || msg.type === 'AUTH_ERROR') {
       controller.showBanner?.(msg.error || 'AakashVani: translation unavailable — check popup Mode/API key');
     }
@@ -627,8 +635,10 @@
       resetCaptionState(false);
       // Preserve cache for backward seeks within 30s (short rewinds)
       const preserveCache = seekDirection === 'backward' && seekDistance <= 30;
-      controller.flush(preserveCache);
+      // Record the seek BEFORE flushing so the scheduler sees the current
+      // direction/distance when deciding whether to preserve the cache window.
       controller.recordSeek?.({ direction: seekDirection, distance: seekDistance, from: seekFrom, to: seekTo });
+      controller.flush(preserveCache);
     };
     const pauseHandler = () => controller.pauseDubbed?.();
     const playHandler = () => controller.resumeDubbed?.();

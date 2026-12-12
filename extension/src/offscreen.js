@@ -38,6 +38,9 @@ let _translator = null;
 let _translatorLang = null;
 let _apiChecked = false;
 let _apiAvailable = false;
+// When Chrome's model is still downloading, skip it for a while so every
+// caption does not pay the timeout before using the local fallback.
+let _chromeUnavailableUntil = 0;
 
 function _detectTranslatorAPI() {
   if (_apiChecked) return _apiAvailable;
@@ -58,10 +61,23 @@ function _getTranslatorAPI() {
   return window.Translator || (window.translation && window.translation.Translator) || (window.ai && window.ai.translator) || null;
 }
 
+// Chrome's on-device model can be "downloadable" and `create()` may block for
+// minutes while it downloads. Fail fast so the caller can use the local
+// IndicTrans2 fallback instead of hanging the caption pipeline.
+function _withTimeout(promise, ms, code, message) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(makeError(code, message)), ms)),
+  ]);
+}
+
 async function _getTranslator(targetLang) {
   const code = CHROME_LANG[targetLang];
   if (!code) throw makeError(ERR_LOCAL_UNSUPPORTED, `Unsupported target language: ${targetLang}`);
   if (_translator && _translatorLang === code) return _translator;
+  if (Date.now() < _chromeUnavailableUntil) {
+    throw makeError(ERR_LOCAL_UNAVAILABLE, `Chrome Translator model for en→${code} is still downloading`);
+  }
 
   const TranslatorAPI = _getTranslatorAPI();
   if (!TranslatorAPI) throw makeError(ERR_LOCAL_UNAVAILABLE, 'CHROME_TRANSLATOR_MISSING');
@@ -84,13 +100,25 @@ async function _getTranslator(targetLang) {
 
   try {
     if (typeof TranslatorAPI.create === 'function') {
-      _translator = await TranslatorAPI.create({ sourceLanguage: 'en', targetLanguage: code });
+      _translator = await _withTimeout(
+        TranslatorAPI.create({ sourceLanguage: 'en', targetLanguage: code }),
+        3000, ERR_LOCAL_UNAVAILABLE,
+        `Chrome Translator model for en→${code} is not ready (download in progress)`,
+      );
     } else if (typeof TranslatorAPI.createTranslator === 'function') {
-      _translator = await TranslatorAPI.createTranslator({ sourceLanguage: 'en', targetLanguage: code });
+      _translator = await _withTimeout(
+        TranslatorAPI.createTranslator({ sourceLanguage: 'en', targetLanguage: code }),
+        3000, ERR_LOCAL_UNAVAILABLE,
+        `Chrome Translator model for en→${code} is not ready (download in progress)`,
+      );
     } else {
       throw makeError(ERR_LOCAL_INIT_FAILED, 'Translator API has no create() factory');
     }
   } catch (e) {
+    if (e.code === ERR_LOCAL_UNAVAILABLE) {
+      // Model still downloading — use the local fallback for the next 5 min.
+      _chromeUnavailableUntil = Date.now() + 5 * 60 * 1000;
+    }
     if (e.code) throw e;
     throw makeError(ERR_LOCAL_INIT_FAILED, `Translator initialization failed: ${e.message || e}`);
   }
@@ -140,6 +168,23 @@ async function fetchCloudTranslation(text, targetLang, apiKey, engineUrl) {
 // Backward-compat alias
 const translateWithSarvam = fetchCloudTranslation;
 
+// Local English→Indic translation (IndicTrans2 int8 on the backend). Used as a
+// fallback when Chrome's on-device model is unavailable or still downloading.
+async function fetchLocalTranslation(text, targetLang, engineUrl) {
+  const base = engineUrl || 'http://127.0.0.1:8000';
+  const res = await fetch(`${base}/api/v1/translate/local`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, target_lang: targetLang || 'te-IN' }),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`local translate ${res.status}: ${txt.slice(0, 160)}`);
+  }
+  const data = await res.json();
+  return data.translated_text || '';
+}
+
 // ---- Message listener ----
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   // ASR lifecycle (tab capture) — handles its own types, falls through otherwise
@@ -152,19 +197,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const { text, targetLang, mode, apiKey, engineUrl } = msg.payload;
     const fallbackApiUrl = engineUrl || 'http://127.0.0.1:8000';
 
-    // Edge / Local mode: Chrome Translator only — never fall back to Sarvam or any cloud provider
+    // Edge / Local mode: Chrome Translator, then the local IndicTrans2 backend.
+    // Never fall back to Sarvam or any cloud provider.
     if (mode === 'edge') {
       try {
         const translated = await translateWithChrome(text, targetLang);
         sendResponse({ ok: true, translated, source: 'chrome' });
-      } catch (e) {
-        const err = e.code ? e : makeError(ERR_LOCAL_FAILED, String(e.message || e));
-        sendResponse({ ok: false, error: err });
+      } catch (chromeErr) {
+        try {
+          const translated = await fetchLocalTranslation(text, targetLang, fallbackApiUrl);
+          sendResponse({ ok: true, translated, source: 'local' });
+        } catch (localErr) {
+          const err = chromeErr.code ? chromeErr : makeError(ERR_LOCAL_FAILED, String(chromeErr.message || chromeErr));
+          sendResponse({ ok: false, error: err });
+        }
       }
       return;
     }
 
-    // Cloud mode: Chrome first, Sarvam fallback only when Chrome fails
+    // Cloud mode: Chrome first, Sarvam, then local as a last resort.
     if (mode === 'cloud') {
       try {
         const translated = await translateWithChrome(text, targetLang);
@@ -173,26 +224,36 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         try {
           const translated = await fetchCloudTranslation(text, targetLang, apiKey, fallbackApiUrl);
           sendResponse({ ok: true, translated, source: 'sarvam' });
-        } catch (fallbackErr) {
-          const err = fallbackErr.code ? fallbackErr : classifyCloudError(fallbackErr);
-          sendResponse({ ok: false, error: err });
+        } catch (sarvamErr) {
+          try {
+            const translated = await fetchLocalTranslation(text, targetLang, fallbackApiUrl);
+            sendResponse({ ok: true, translated, source: 'local' });
+          } catch (localErr) {
+            const err = sarvamErr.code ? sarvamErr : classifyCloudError(sarvamErr);
+            sendResponse({ ok: false, error: err });
+          }
         }
       }
       return;
     }
 
-    // Auto mode: Chrome first, Sarvam fallback (existing behavior preserved exactly)
+    // Auto mode: Chrome first, local IndicTrans2, then Sarvam (if a key exists).
     try {
       const translated = await translateWithChrome(text, targetLang);
       sendResponse({ ok: true, translated, source: 'chrome' });
     } catch (chromeErr) {
       try {
-        const translated = await fetchCloudTranslation(text, targetLang, apiKey, fallbackApiUrl);
-        console.log('[AakashVani:offscreen] Cloud fallback succeeded');
-        sendResponse({ ok: true, translated, source: 'sarvam-fallback' });
-      } catch (fallbackErr) {
-        const err = fallbackErr.code ? fallbackErr : classifyCloudError(fallbackErr);
-        sendResponse({ ok: false, error: err });
+        const translated = await fetchLocalTranslation(text, targetLang, fallbackApiUrl);
+        sendResponse({ ok: true, translated, source: 'local' });
+      } catch (localErr) {
+        try {
+          const translated = await fetchCloudTranslation(text, targetLang, apiKey, fallbackApiUrl);
+          console.log('[AakashVani:offscreen] Cloud fallback succeeded');
+          sendResponse({ ok: true, translated, source: 'sarvam-fallback' });
+        } catch (fallbackErr) {
+          const err = fallbackErr.code ? fallbackErr : classifyCloudError(fallbackErr);
+          sendResponse({ ok: false, error: err });
+        }
       }
     }
   })();

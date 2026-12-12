@@ -20,7 +20,10 @@ class TimelineScheduler {
     this._prevVolume = null;
     this._generation = 0;
     this.cacheWindowS = 30;
-    this.latePolicy = 'drop';
+    this.latePolicy = 'reschedule';
+    // Current video playback rate. Segments are scheduled in video-time, so a
+    // rate change rescales their duration from the immutable base duration.
+    this._currentRate = 1.0;
     // Monotonic sequence number assigned to each segment added to this scheduler.
     this._segmentSeq = 0;
     // Structured per-segment lifecycle log (for observability / regression).
@@ -110,20 +113,34 @@ class TimelineScheduler {
       const stillProcessing = seg.state === 'translating' || seg.state === 'synthesizing';
       const shouldDiscard = beyondCacheWindow || stillProcessing || !preserveCacheWindow;
       
-      if (seg.generation < currentGeneration && 
-          seg.state !== 'completed' && 
-          seg.state !== 'discarded' &&
-          shouldDiscard) {
-        seg.state = 'discarded';
-        this._cleanupSegment(seg);
-        this._segmentMetrics.segmentsDiscarded++;
-        this.logSegment(seg.id, 'discarded', {
-          sequence_number: seg.sequenceNumber,
-          generation: seg.generation,
-          drop_reason: beyondCacheWindow ? 'stale-generation-beyond-cache' : (stillProcessing ? 'stale-generation-processing' : 'stale-generation-flush'),
-          caption_text: (seg.caption.text || '').slice(0, 120),
-        });
-        invalidated++;
+      if (seg.generation < currentGeneration &&
+          seg.state !== 'completed' &&
+          seg.state !== 'discarded') {
+        if (shouldDiscard) {
+          seg.state = 'discarded';
+          this._cleanupSegment(seg);
+          this._segmentMetrics.segmentsDiscarded++;
+          this.logSegment(seg.id, 'discarded', {
+            sequence_number: seg.sequenceNumber,
+            generation: seg.generation,
+            drop_reason: beyondCacheWindow ? 'stale-generation-beyond-cache' : (stillProcessing ? 'stale-generation-processing' : 'stale-generation-flush'),
+            caption_text: (seg.caption.text || '').slice(0, 120),
+          });
+          invalidated++;
+        } else {
+          // Preserved for a short rewind. Stop any active playback so audio
+          // from the old position does not continue over the rewound video,
+          // then promote it to the current generation so tick()'s
+          // stale-generation guard does not discard it on the next pass.
+          if (seg.state === 'playing') {
+            try { seg.audio.pause(); } catch (_) {}
+            try { seg.audio.currentTime = 0; } catch (_) {}
+            seg.state = 'ready';
+            seg.scheduledAt = null;
+          }
+          seg.preservedFromGeneration = seg.generation;
+          seg.generation = currentGeneration;
+        }
       }
     }
     if (invalidated > 0) {
@@ -299,14 +316,17 @@ class TimelineScheduler {
       targetStart = now + READY_LEAD;
       targetEnd = targetStart + (audio.duration || caption.duration || 3);
     }
+    // targetEnd is in video-time. When audio follows the video rate, the
+    // video-time span is the audio's content duration (unscaled).
+    const baseDuration = targetEnd - targetStart;
     // If audio metadata isn't loaded yet, wait for it and update targetEnd.
     if (audio.readyState < 1) { // HAVE_METADATA
       audio.onloadedmetadata = () => {
         if (caption.endTime == null) {
-          targetEnd = targetStart + audio.duration;
           for (const seg of this.segments) {
-            if (seg.caption.id === caption.id && seg.targetEnd !== targetEnd) {
-              seg.targetEnd = targetEnd;
+            if (seg.caption.id === caption.id) {
+              seg.baseDuration = audio.duration;
+              seg.targetEnd = seg.targetStart + audio.duration;
             }
           }
         }
@@ -327,6 +347,7 @@ class TimelineScheduler {
       audio,
       targetStart,
       targetEnd,
+      baseDuration,
       // Preserve the caption's original intended start time for latency tracking
       originalTargetStart: caption.startTime != null ? caption.startTime - TimelineScheduler.AUDIO_LEAD : now,
       state: 'ready',
@@ -378,15 +399,14 @@ class TimelineScheduler {
   static AUDIO_LEAD = 0.3;
 
   // Segments arriving more than this many seconds late are skipped (stale audio).
-  // Increased from 5.0 to 8.0 to account for translation + TTS latency (600-2000ms).
   static LATE_AUDIO_THRESHOLD = 8.0;
 
   // Late segment policy (Research #5): 'drop' | 'play' | 'compress' | 'reschedule'
-  // - 'drop': discard late segments (default, current behavior)
+  // - 'drop': discard late segments (old behavior, causes gaps)
   // - 'play': play late segments immediately (may overlap)
   // - 'compress': play with time-compression (playbackRate > 1) — DISABLED: causes 1.5x speed
-  // - 'reschedule': shift to play as soon as possible (causes overlapping audio — use with caution)
-  static LATE_POLICY = 'drop';
+  // - 'reschedule': shift to play as soon as possible, queued after current segment (continuous)
+  static LATE_POLICY = 'reschedule';
 
   // Maximum additional delay (seconds) a rescheduled late segment may introduce
   // before it is considered obsolete and dropped. Prevents unbounded catch-up.
@@ -440,7 +460,7 @@ class TimelineScheduler {
         const lateBy = now - playAt;
         if (lateBy > TimelineScheduler.LATE_AUDIO_THRESHOLD) {
           // Apply late segment policy (Research #5)
-          switch (TimelineScheduler.LATE_POLICY) {
+          switch (this.latePolicy) {
             case 'play':
               // Play immediately despite being late
               console.log(`[AakashVani] late segment playing immediately (${lateBy.toFixed(1)}s late): "${seg.caption.text.slice(0,40)}"`);
@@ -476,8 +496,24 @@ class TimelineScheduler {
                 }
                 continue;
               }
-              if (catchUpDelay > TimelineScheduler.MAX_RESCHEDULE_DELAY) {
-                // Too far behind — playing it would create unbounded delay.
+              // For continuous playback: queue after currently playing/ready
+              // segments to avoid overlap. The cap applies to the ACTUAL added
+              // queue delay, not to how late the segment is relative to its
+              // original caption time — otherwise a segment that can be queued
+              // promptly is dropped just because the pipeline fell behind.
+              // Only a currently playing segment can delay this one: tick()
+              // stops at currentIndex, so later ready segments cannot play
+              // before it. Exclude the late segment itself.
+              let queueAfter = now + TimelineScheduler.AUDIO_LEAD;
+              for (const s of this.segments) {
+                if (s !== seg && s.state === 'playing') {
+                  queueAfter = Math.max(queueAfter, s.targetEnd);
+                }
+              }
+              const queueDelay = queueAfter - now;
+              if (queueDelay > TimelineScheduler.MAX_RESCHEDULE_DELAY) {
+                // The queue itself is too deep — playing this would create
+                // unbounded delay. Drop only in that case.
                 seg.state = 'discarded';
                 this._cleanupSegment(seg);
                 this._segmentMetrics.segmentsDiscarded++;
@@ -488,18 +524,21 @@ class TimelineScheduler {
                   source_end: seg.targetEnd,
                   lateness_ms: lateBy * 1000,
                   catch_up_delay_ms: catchUpDelay * 1000,
-                  drop_reason: 'catch-up-too-long',
+                  queue_delay_ms: queueDelay * 1000,
+                  drop_reason: 'queue-too-deep',
                   segment_status: 'discarded',
                   caption_text: (seg.caption.text || '').slice(0, 120),
                 });
                 this.currentIndex++;
-                console.log(`[AakashVani] stale segment discarded (catch-up ${catchUpDelay.toFixed(1)}s > max ${TimelineScheduler.MAX_RESCHEDULE_DELAY}s): "${seg.caption.text.slice(0,40)}"`);
+                console.log(`[AakashVani] stale segment discarded (queue delay ${queueDelay.toFixed(1)}s > max ${TimelineScheduler.MAX_RESCHEDULE_DELAY}s): "${seg.caption.text.slice(0,40)}"`);
                 if (this.onStaleDrop) {
                   try { this.onStaleDrop(seg); } catch (_) {}
                 }
                 continue;
               }
-              console.log(`[AakashVani] late segment rescheduled (${lateBy.toFixed(1)}s late, catch-up ${catchUpDelay.toFixed(1)}s): "${seg.caption.text.slice(0,40)}"`);
+              seg.targetStart = queueAfter;
+              seg.targetEnd = seg.targetStart + (seg.caption.duration || 3);
+              console.log(`[AakashVani] late segment rescheduled (${lateBy.toFixed(1)}s late, catch-up ${catchUpDelay.toFixed(1)}s, queued after ${queueAfter.toFixed(2)}s): "${seg.caption.text.slice(0,40)}"`);
               this._segmentMetrics.segmentsRescheduled++;
               this.logSegment(seg.id, 'rescheduled', {
                 sequence_number: seg.sequenceNumber,
@@ -511,8 +550,6 @@ class TimelineScheduler {
                 segment_status: 'rescheduled',
                 caption_text: (seg.caption.text || '').slice(0, 120),
               });
-              seg.targetStart = now + TimelineScheduler.AUDIO_LEAD;
-              seg.targetEnd = seg.targetStart + (seg.caption.duration || 3);
               // Do NOT advance currentIndex — next tick will play this segment.
               this.startTickMonitor();
               continue;
@@ -589,7 +626,8 @@ class TimelineScheduler {
     if (seg.state !== 'ready') return;
     seg.state = 'playing';
     seg.scheduledAt = Date.now();
-    seg.audio.playbackRate = compress ? 1.5 : 1.0;  // Time compression for late segments
+    // Preserve the current video rate; only late-segment compression overrides it.
+    seg.audio.playbackRate = compress ? 1.5 : this._currentRate;
     seg.audio.preservesPitch = true;
     // Lower background video volume while the dub segment is speaking.
     this.duck(true);
@@ -652,12 +690,13 @@ class TimelineScheduler {
   }
 
   handleRateChange(rate) {
-    if (rate === 1) return;
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    this._currentRate = rate;
     for (const seg of this.segments) {
       if (seg.generation !== this._generation) continue;
       if (seg.state !== 'ready' && seg.state !== 'playing') continue;
-      const originalDuration = seg.targetEnd - seg.targetStart;
-      seg.targetEnd = seg.targetStart + originalDuration / rate;
+      // targetEnd is video-time and does not change with rate; only the audio
+      // element's playbackRate follows the video.
       if (seg.state === 'playing' && seg.audio) {
         seg.audio.playbackRate = rate;
       }
@@ -677,10 +716,11 @@ class SyncController {
     this.settings = { 
     ducking: 1, 
     mode: 'auto', 
+    language: 'te-IN',
     ttsBackend: 'piper', 
     asrFallback: false,
     cacheWindowS: 30,
-    latePolicy: 'drop',
+    latePolicy: 'reschedule',
     maxCacheEntries: 20,
     persistentCache: true,
   };
@@ -749,6 +789,12 @@ class SyncController {
       recoveryLatencyMs: null,
     };
 
+    // Session-level metrics aggregation (slot error, recovery, preservation,
+    // cache service ratio). Loaded as a global via manifest ordering.
+    const MetricsClass = (typeof window !== 'undefined' && window.MetricsCollector)
+      || (typeof MetricsCollector !== 'undefined' ? MetricsCollector : null);
+    this._metrics = MetricsClass ? new MetricsClass() : null;
+
     // Seek recovery tracking (Task 3)
     this._seekStartTime = 0;
     this._seekMeta = null;
@@ -775,13 +821,15 @@ class SyncController {
     // Initialize persistent caches and hydrate memory maps
     this._initPromise = this._initializePersistentCaches();
 
-    chrome.storage.local.get(['ducking', 'mode', 'ttsBackend', 'apiKey', 'asrFallback', 'cacheWindowS', 'latePolicy', 'maxCacheEntries', 'persistentCache'], (s) => {
+    chrome.storage.local.get(['ducking', 'mode', 'language', 'ttsBackend', 'apiKey', 'asrFallback', 'cacheWindowS', 'latePolicy', 'maxCacheEntries', 'persistentCache'], (s) => {
       this.settings = { ...this.settings, ...s };
+      // Verba was removed; migrate a stale stored value to Piper.
+      if (this.settings.ttsBackend === 'verba') this.settings.ttsBackend = 'piper';
       this.settings.asrFallback = !!this.settings.asrFallback;
       this.settings.persistentCache = this.settings.persistentCache !== false;
       this.scheduler.duckLevel = this.settings.ducking ?? 1;
       this.scheduler.cacheWindowS = this.settings.cacheWindowS ?? 30;
-      this.scheduler.latePolicy = this.settings.latePolicy ?? 'drop';
+      this.scheduler.latePolicy = this.settings.latePolicy ?? 'reschedule';
     });
 
     // Phase 2: TranscriptController for revision-aware caption pipeline
@@ -830,6 +878,12 @@ class SyncController {
         } else {
           this._prefetchStats.segmentsPlayedLate++;
         }
+        // Session metrics: slot error distribution + words actually heard.
+        if (this._metrics) {
+          this._metrics.recordSegmentPlayed({ latenessMs, generation: schedSeg.generation });
+          const heardText = schedSeg && schedSeg.caption && schedSeg.caption.text;
+          if (heardText) this._metrics.recordWordsHeard((heardText.match(/\S+/g) || []).length);
+        }
         // Track language switch timing (Research #8)
         const segLang = schedSeg.targetLanguage;
         if (segLang && this._languageSwitchStats.switchInitiatedAt) {
@@ -858,6 +912,7 @@ class SyncController {
           if (schedSeg.generation === this._generation) {
             const recoveryMs = Date.now() - this._seekStartTime;
             this._resourceStats.recoveryLatencyMs = recoveryMs;
+            this._metrics?.recordSeekRecovery(recoveryMs);
             this._recoveryRecorded = true;
             console.log(`[AakashVani] seek recovery: ${recoveryMs}ms (${this._seekMeta?.direction || 'unknown'} ${this._seekMeta?.distance?.toFixed(1) || '?'}s)`);
             this._seekStartTime = 0;
@@ -944,6 +999,10 @@ class SyncController {
           this._languageSwitchStats.switchCount++;
           console.log(`[AakashVani] Language switch initiated: ${oldLanguage} → ${newLanguage}`);
         }
+        // Update the live setting FIRST: processLine() reads settings.language
+        // for every translation/TTS request, so without this the pipeline keeps
+        // synthesizing the old language even though the popup changed.
+        this.settings.language = newLanguage;
         this._generation++;
         this.scheduler.setGeneration(this._generation);
         this.scheduler.invalidateStaleGenerations(this._generation);
@@ -966,7 +1025,8 @@ class SyncController {
         // C6: Provider switch — update setting and clear TTS cache so stale
         // audio from the previous provider is never reused.
         const prev = this.settings.ttsBackend;
-        this.settings.ttsBackend = ch.ttsBackend.newValue;
+        // Verba was removed; never route to it even if a stale value arrives.
+        this.settings.ttsBackend = ch.ttsBackend.newValue === 'verba' ? 'piper' : ch.ttsBackend.newValue;
         this._ttsCache.clear();
         console.log(
           `[AakashVani] TTS backend switched: ${prev} → ${this.settings.ttsBackend} — TTS cache cleared`
@@ -1404,6 +1464,28 @@ class SyncController {
     };
   }
 
+  // Session-level metrics report (distributions, not means). Consumed by the
+  // popup/E2E harness via the GET_METRICS_REPORT message.
+  getMetricsReport() {
+    const report = this._metrics ? this._metrics.getReport() : null;
+    const scheduler = this.scheduler.getSegmentMetrics();
+    return {
+      ...(report || {}),
+      scheduler: {
+        segmentsAdded: scheduler.segmentsAdded,
+        segmentsPlayed: scheduler.segmentsPlayed,
+        segmentsDiscarded: scheduler.segmentsDiscarded,
+        segmentsRescheduled: scheduler.segmentsRescheduled,
+        avgLatenessMs: scheduler.avgLatenessMs,
+        p90LatenessMs: scheduler.p90LatenessMs,
+        pendingSegments: scheduler.pendingSegments,
+        queueDepth: scheduler.queueDepth,
+      },
+      generation: this._generation,
+      timestamp: Date.now(),
+    };
+  }
+
   // Comprehensive end-to-end evidence report (Research #12)
   getEvidenceReport() {
     const prefetch = this.getPrefetchStats();
@@ -1510,12 +1592,17 @@ class SyncController {
     const rawText = typeof caption === 'string' ? caption.trim() : (caption.text || '').trim();
     if (!rawText) return null;
 
+    this._metrics?.recordWordsRequested((rawText.match(/\S+/g) || []).length);
+
     const lang = settings.language || 'te-IN';
     const cacheKey = `${rawText}|${lang}|${settings.mode || 'auto'}`;
 
     // C3: Check translation cache
     let translated = this._translationCache.get(cacheKey);
-    if (!translated) {
+    if (translated) {
+      this._metrics?.recordCacheHit();
+    } else {
+      this._metrics?.recordCacheMiss();
       let res;
       try {
         res = await chrome.runtime.sendMessage({
@@ -1582,7 +1669,10 @@ class SyncController {
     let audioBase64 = this._ttsCache.get(ttsCacheKey);
     let ttsDuration = null;
     let ttsRequestId = null;
-    if (!audioBase64) {
+    if (audioBase64) {
+      this._metrics?.recordCacheHit();
+    } else {
+      this._metrics?.recordCacheMiss();
       let tts;
       try {
         tts = await chrome.runtime.sendMessage({ type: 'TTS_ONLY', text: translated, language: lang, backend, apiKey: settings.apiKey || '' });
@@ -1826,8 +1916,10 @@ class SyncController {
     this._seekMeta = meta;
     this._seekStartTime = Date.now();
     this._recoveryRecorded = false;
-    // Track if this was a backward seek (rewind) for cache preservation
-    this._lastSeekWasBackward = meta.direction === 'backward';
+    // Track short backward seeks (rewinds within the cache window) for cache
+    // preservation. Long rewinds must clear the cache like a forward seek.
+    this._lastSeekWasBackward = meta.direction === 'backward'
+      && (meta.distance == null || meta.distance <= this.scheduler.cacheWindowS);
     // Flush triggers generation increment in flush()
   }
 
@@ -1839,8 +1931,12 @@ class SyncController {
     this.scheduler.setGeneration(this._generation);
     this.scheduler.invalidateStaleGenerations(this._generation, preserveCacheWindow);
     this._stopDriftMonitor();
-    if (!preserveCache) {
+    if (!preserveCacheWindow) {
       this.scheduler.clear();
+    } else {
+      // Re-scan from the start so preserved segments before the old cursor can
+      // replay after a rewind (tick() skips completed/discarded ones).
+      this.scheduler.currentIndex = 0;
     }
     this.queue = [];
     this._checkpointBuffer = [];
@@ -1850,17 +1946,25 @@ class SyncController {
       this.scheduler.duck(false);
       this._originalDucked = false;
     }
-    this._translationCache.clear();
-    this._ttsCache.clear();
-    // Clear persistent caches as well
-    this._persistentTranslationCache?.clear?.();
-    this._persistentTtsCache?.clear?.();
+    // Short rewinds keep the cache so already-generated audio is reused instead
+    // of regenerated. Only a full flush (forward seek / long rewind) clears it.
+    if (!preserveCacheWindow) {
+      this._translationCache.clear();
+      this._ttsCache.clear();
+      // Clear persistent caches as well
+      this._persistentTranslationCache?.clear?.();
+      this._persistentTtsCache?.clear?.();
+    }
     // Clear AudioPlayoutNode (Task 4)
     if (this._playout) {
       this._playout.clear();
     }
+    // Re-arm periodic timers: flush stops them so a seek cannot race the old
+    // generation, but telemetry/cleanup must resume for the new generation.
     if (this._cleanupTimer) { clearInterval(this._cleanupTimer); this._cleanupTimer = null; }
     if (this._telemetryTimer) { clearInterval(this._telemetryTimer); this._telemetryTimer = null; }
+    this._cleanupTimer = setInterval(() => this._periodicCleanup(), 30000);
+    this._telemetryTimer = setInterval(() => this._sampleBufferHealth(), 5000);
     this.playing = false;
     this.duck(false);
     this._resourceStats.cancellations++;

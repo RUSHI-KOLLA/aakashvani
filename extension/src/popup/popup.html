@@ -69,7 +69,7 @@
             <select id="mode">
                 <option value="off">Off — Disabled</option>
                 <option value="auto" selected>Auto (Free: GTX + Local TTS)</option>
-                <option value="edge">Edge (Chrome Translate + Local Piper TTS)</option>
+                <option value="edge">Edge (Chrome Translate + Local TTS)</option>
                 <option value="cloud">Cloud (Sarvam, BYOK, Paid)</option>
             </select>
         </div>
@@ -127,9 +127,9 @@
 
     <label>Late Segment Policy</label>
     <select id="late-policy">
-        <option value="drop">Drop late segments (default)</option>
+        <option value="drop">Drop late segments</option>
         <option value="play">Play immediately</option>
-        <option value="reschedule">Reschedule to play ASAP</option>
+        <option value="reschedule" selected>Reschedule to play ASAP (default)</option>
         <option value="compress">Compress (1.5x speed)</option>
     </select>
     <p class="hint">What to do when dub audio arrives after its scheduled time.</p>

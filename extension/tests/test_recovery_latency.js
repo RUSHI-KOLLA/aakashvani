@@ -377,7 +377,9 @@ async function testSeekBackwardWithin30sPreservesCache() {
   
   assertEq(seg2.state, 'ready', 'segment within cache window preserved (not invalidated)');
   assertEq(seg2.targetStart, originalTargetStart, 'segment targetStart unchanged');
-  assertEq(seg2.generation, originalGen, 'segment generation unchanged (not re-added)');
+  assertEq(seg2.generation, env.controller._generation, 'preserved segment promoted to current generation');
+  assertEq(seg2.preservedFromGeneration, originalGen, 'preserved segment remembers its origin generation');
+  assert(env.controller.scheduler.segments.includes(seg2), 'preserved segment remains in the scheduler');
 
   // Now advance to play seg-2 - recovery should be fast (< 100ms)
   // We need to record seek start time, then play
@@ -385,6 +387,7 @@ async function testSeekBackwardWithin30sPreservesCache() {
   
   env.video.currentTime = 13.5; // past playAt for seg-2
   env.controller.scheduler.tick();
+  assert(seg2.state !== 'discarded', 'preserved segment survives tick() stale-generation guard');
   
   // Check recovery latency
   const stats = env.controller.getResourceStats();
@@ -584,6 +587,41 @@ async function testRecordSeekCalledFromContent() {
   env.controller.scheduler.stopTickMonitor();
 }
 
+async function testFlushPreservesCachesOnShortRewind() {
+  section('Test 7: flush(true) preserves translation/TTS caches; flush(false) clears them');
+  const env = createEnv({ withController: true, fakeClock: true });
+  const c = env.controller;
+
+  c._translationCache.set('k', 'translated');
+  c._ttsCache.set('k', 'audio');
+  c.flush(true);
+  assertEq(c._translationCache.get('k'), 'translated', 'translation cache preserved on short rewind');
+  assertEq(c._ttsCache.get('k'), 'audio', 'TTS cache preserved on short rewind');
+
+  c.flush(false);
+  assertEq(c._translationCache.size, 0, 'translation cache cleared on full flush');
+  assertEq(c._ttsCache.size, 0, 'TTS cache cleared on full flush');
+
+  clearInterval(c._telemetryTimer);
+  clearInterval(c._cleanupTimer);
+}
+
+async function testFlushRearmsTimers() {
+  section('Test 8: flush re-arms telemetry and cleanup timers');
+  const env = createEnv({ withController: true, fakeClock: true });
+  const c = env.controller;
+
+  assert(c._telemetryTimer != null, 'telemetry timer armed initially');
+  assert(c._cleanupTimer != null, 'cleanup timer armed initially');
+
+  c.flush(true);
+  assert(c._telemetryTimer != null, 'telemetry timer re-armed after flush');
+  assert(c._cleanupTimer != null, 'cleanup timer re-armed after flush');
+
+  clearInterval(c._telemetryTimer);
+  clearInterval(c._cleanupTimer);
+}
+
 async function run() {
   await testSeekForwardOver30sInvalidatesCache();
   await testSeekBackwardWithin30sPreservesCache();
@@ -591,6 +629,8 @@ async function run() {
   await testRapidConsecutiveSeeksOnlyLastMeasured();
   await testCacheWindowBoundaryExactly30s();
   await testRecordSeekCalledFromContent();
+  await testFlushPreservesCachesOnShortRewind();
+  await testFlushRearmsTimers();
 
   console.log(`\n${'='.repeat(60)}`);
   console.log(`RECOVERY LATENCY TESTS: ${_pass} passed, ${_fail} failed`);

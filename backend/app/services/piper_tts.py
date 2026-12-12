@@ -191,7 +191,6 @@ def _synthesize_once(text, target_lang):
 
     except Exception as e:
         tb = traceback.format_exc()
-        print(f"[AakashVani:piper_tts] synthesis failed [{target_lang}] text={repr(text[:120])}\n{tb}", flush=True)
         logger.error("Piper TTS synthesis failed [%s]: %s\n%s", target_lang, e, tb)
         raise
 
@@ -249,6 +248,5 @@ async def _synthesize_stream_generator(text: str, target_lang: str):
     except Exception as e:
         import traceback
         tb = traceback.format_exc()
-        print(f"[AakashVani:piper_tts] stream synthesis failed [{target_lang}] text={repr(text[:120])}\n{tb}", flush=True)
-        logger.error("Piper TTS stream synthesis failed [%s]: %s", target_lang, e)
+        logger.error("Piper TTS stream synthesis failed [%s]: %s\n%s", target_lang, e, tb)
         raise

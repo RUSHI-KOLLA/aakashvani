@@ -185,6 +185,62 @@ def test_piper_empty_text():
         assert_("empty text" in str(exc).lower(), f"empty text error: {exc}")
 
 
+def test_piper_broken_stdout():
+    """A dead stdout must not turn a synthesis failure into an HTTP 500.
+
+    The error handlers used print(), which raises BrokenPipeError when the
+    server's stdout is a pipe whose reader has gone away.  That escaped the
+    handler as an unhandled exception.
+    """
+    import asyncio
+
+    class BrokenStdout:
+        def write(self, _data):
+            raise BrokenPipeError("stdout pipe is closed")
+
+        def flush(self):
+            raise BrokenPipeError("stdout pipe is closed")
+
+    assert wait_available("te-IN")
+
+    # The service layer must report the real failure, not a BrokenPipeError.
+    old_stdout = sys.stdout
+    sys.stdout = BrokenStdout()
+    try:
+        asyncio.run(piper_tts.synthesize("   !!!   ", "te-IN"))
+        err = None
+    except ValueError as exc:
+        err = exc
+    except Exception as exc:  # pragma: no cover - the regression
+        err = exc
+    finally:
+        sys.stdout = old_stdout
+    assert_(
+        isinstance(err, ValueError),
+        f"a broken stdout does not mask the real error (got {type(err).__name__}: {err})",
+    )
+
+    # And the HTTP layer must return a normal error response, not a 500.
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    old_stdout = sys.stdout
+    sys.stdout = BrokenStdout()
+    try:
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/v1/tts/piper",
+                json={"text": "   !!!   ", "target_lang": "te-IN"},
+            )
+        status = resp.status_code
+    except Exception as exc:  # pragma: no cover - the regression
+        status = f"exception: {exc}"
+    finally:
+        sys.stdout = old_stdout
+    assert_(status != 500, f"/api/v1/tts/piper does not return 500 with a broken stdout (got {status})")
+
+
 if __name__ == "__main__":
     test_piper_voice_info()
     test_piper_language_voice_mapping_correctness()
@@ -194,5 +250,6 @@ if __name__ == "__main__":
     test_piper_missing_model_scenario()
     test_piper_unsupported_lang()
     test_piper_empty_text()
+    test_piper_broken_stdout()
     print(f"\nPIPER TESTS: {PASS} pass, {FAIL} fail")
     sys.exit(1 if FAIL else 0)

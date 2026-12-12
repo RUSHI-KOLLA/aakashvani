@@ -488,29 +488,33 @@ section('TEST-11: Input validation in push()');
 // TEST-12: close() cleans up AudioContext
 // ============================================================
 section('TEST-12: close() closes AudioContext and cleans up');
-{
-  const audioContext = new MockAudioContext();
-  const playout = new AudioPlayoutNode({ audioContext });
-  
+(async () => {
+  // Owned context: close() must close it.
+  const playout = new AudioPlayoutNode();
   playout.push(makeChunk(0.1), 0.1, 16000);
-  
+
   // Close should return a promise
   const closePromise = playout.close();
   assert(closePromise instanceof Promise, 'close() returns Promise');
-  
-  closePromise.then(() => {
-    assert(audioContext.isClosed(), 'AudioContext closed');
-    console.log('TEST-12: PASS');
-  });
-}
+  await closePromise;
+  assert(playout._audioContext.isClosed(), 'owned AudioContext closed');
 
-// ============================================================
-// Summary
-// ============================================================
-console.log(`\n${'='.repeat(60)}`);
-console.log(`AUDIO PLAYOUT TESTS: ${_pass} passed, ${_fail} failed out of ${_total} checks`);
-console.log(`${'='.repeat(60)}`);
+  // External context: close() must NOT close a context it does not own.
+  const external = new MockAudioContext();
+  const playout2 = new AudioPlayoutNode({ audioContext: external });
+  await playout2.close();
+  assert(!external.isClosed(), 'external AudioContext left open');
 
-if (_fail > 0) {
-  process.exit(1);
-}
+  console.log('TEST-12: PASS');
+
+  // ============================================================
+  // Summary
+  // ============================================================
+  console.log(`\n${'='.repeat(60)}`);
+  console.log(`AUDIO PLAYOUT TESTS: ${_pass} passed, ${_fail} failed out of ${_total} checks`);
+  console.log(`${'='.repeat(60)}`);
+
+  if (_fail > 0) {
+    process.exit(1);
+  }
+})();

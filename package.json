@@ -6,7 +6,7 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "for t in transcript_regression transcript_controller processline_lifecycle caption_pipeline adversarial tts_routing sarvam_api_key asr_fallback translation_mode; do node extension/tests/test_$t.js; done",
+    "test": "set -e; for f in extension/tests/test_*.js extension/tests/test_*.cjs; do case \"$f\" in *test_browser_e2e.js) continue;; esac; echo \"== $f\"; node \"$f\"; done",
     "test:e2e": "node extension/tests/test_browser_e2e.js",
     "test:all": "npm test && npm run test:e2e"
   },

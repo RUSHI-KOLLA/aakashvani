@@ -35,7 +35,7 @@ const DEFAULTS = {
   ducking: 10,
   engineUrl: 'http://127.0.0.1:8000',
   cacheWindow: 30,
-  latePolicy: 'drop',
+  latePolicy: 'reschedule',
   maxCacheEntries: 20,
   persistentCache: true,
 };
@@ -111,6 +111,12 @@ async function checkVideo() {
 async function loadSettings() {
   const saved = await chrome.storage.local.get([...Object.keys(DEFAULTS), 'authError']);
   const settings = { ...DEFAULTS, ...saved };
+  // Migrate the removed Verba backend to Piper so a stale stored value does
+  // not silently route TTS to the Sarvam endpoint.
+  if (settings.ttsBackend === 'verba') {
+    settings.ttsBackend = 'piper';
+    chrome.storage.local.set({ ttsBackend: 'piper' });
+  }
   els.mode.value = settings.mode;
   els.language.value = settings.language;
   els.ttsEngine.value = settings.ttsBackend;
@@ -133,24 +139,34 @@ function saveSetting(key, value) {
   chrome.storage.local.set({ [key]: value });
   // clear circuit-breaker on key/mode change
   if (key === 'apiKey' || key === 'mode') chrome.storage.local.remove('authError');
-  if (key === 'ttsBackend' || key === 'apiKey') checkTtsConfig();
+  if (key === 'ttsBackend' || key === 'apiKey' || key === 'mode') checkTtsConfig();
 }
 
 function checkTtsConfig() {
   const engine = els.ttsEngine.value;
+  const mode = els.mode.value;
   const apiKey = els.apiKey.value.trim();
-  if (engine === 'sarvam' && !apiKey) {
-    showWarning('Sarvam TTS requires an API key — paste it in the API Key field above.');
+  if ((engine === 'sarvam' || mode === 'cloud') && !apiKey) {
+    showWarning('Sarvam cloud mode requires an API key — paste it in the API Key field above.');
   } else {
     showWarning('');
   }
+}
+
+// Persist the API key while typing (debounced) so closing the popup right after
+// pasting still saves it. The `change` event alone misses that case.
+let _apiKeyTimer = null;
+function saveApiKeySoon() {
+  clearTimeout(_apiKeyTimer);
+  _apiKeyTimer = setTimeout(() => saveSetting('apiKey', els.apiKey.value.trim()), 300);
 }
 
 function bindEvents() {
   els.mode.addEventListener('change', () => saveSetting('mode', els.mode.value));
   els.language.addEventListener('change', () => saveSetting('language', els.language.value));
   els.ttsEngine.addEventListener('change', () => saveSetting('ttsBackend', els.ttsEngine.value));
-  els.apiKey.addEventListener('change', () => saveSetting('apiKey', els.apiKey.value));
+  els.apiKey.addEventListener('input', saveApiKeySoon);
+  els.apiKey.addEventListener('change', () => saveSetting('apiKey', els.apiKey.value.trim()));
   els.cloudFallback.addEventListener('change', () => saveSetting('cloudFallback', els.cloudFallback.checked));
   els.asrFallback.addEventListener('change', async () => {
     const enabled = els.asrFallback.checked;

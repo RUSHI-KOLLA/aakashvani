@@ -15,11 +15,14 @@ from __future__ import annotations
 import base64
 import importlib.util
 import io
+import logging
 import os
 import threading
 import time
 
 import numpy as np
+
+logger = logging.getLogger("aakashvani.asr")
 
 try:
     import soundfile as sf
@@ -149,10 +152,10 @@ class ASRService:
                 self._model = WhisperModel(**kwargs)
                 self._initialized_at = time.time()
                 self._init_error = None
-                print(
-                    f"[asr] model '{self._model_name}' ready "
-                    f"({time.time() - t0:.1f}s, device={kwargs['device']}, "
-                    f"compute={kwargs['compute_type']})"
+                logger.info(
+                    "asr model '%s' ready (%.1fs, device=%s, compute=%s)",
+                    self._model_name, time.time() - t0,
+                    kwargs['device'], kwargs['compute_type'],
                 )
             except Exception as exc:  # download or load failure
                 self._init_error = f"{type(exc).__name__}: {exc}"

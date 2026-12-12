@@ -33,8 +33,10 @@ async function run() {
   // 1b: popup.js saves apiKey to storage
   {
     const pj = fs.readFileSync(path.join(SRC, 'popup.js'), 'utf8');
-    assert(pj.includes("saveSetting('apiKey', els.apiKey.value)"), "popup saves apiKey on input change");
+    assert(pj.includes("saveSetting('apiKey', els.apiKey.value.trim())"), "popup saves apiKey on change");
+    assert(pj.includes("els.apiKey.addEventListener('input', saveApiKeySoon)"), "popup saves apiKey while typing (debounced)");
     assert(pj.includes("els.apiKey.value = settings.apiKey"), "popup loads saved apiKey into input");
+    assert(pj.includes("mode === 'cloud'"), "popup warns when cloud mode has no API key");
   }
 
   section('2. Latest saved key is used after changing');
@@ -65,7 +67,7 @@ async function run() {
 
     // Layer 2: service_worker → backend (sarvam_api_key in request body)
     assert(sw.includes("body.sarvam_api_key = apiKey"), "service_worker adds sarvam_api_key to request body for Sarvam backend");
-    assert(sw.includes("if (!isPiper && apiKey)"), "service_worker only forwards key for Sarvam backend (not Piper)");
+    assert(sw.includes("if (isSarvam && apiKey)"), "service_worker only forwards key for Sarvam backend (not Piper)");
   }
 
   section('5. Piper works without any Sarvam key');
@@ -73,8 +75,10 @@ async function run() {
   {
     const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
     assert(sw.includes("const isPiper = backend === 'piper'"), "Piper path checks backend === 'piper'");
-    assert(sw.includes("if (!isPiper && apiKey)"), "Sarvam key only added when NOT Piper");
-    assert(sw.includes("const path = isPiper ? '/api/v1/tts/piper' : '/api/v1/tts'"), "Piper routes to /api/v1/tts/piper without key");
+    assert(sw.includes("if (isSarvam && apiKey)"), "Sarvam key only added for Sarvam backend");
+    assert(sw.includes("'/api/v1/tts/piper'"), "Piper routes to /api/v1/tts/piper without key");
+    assert(sw.includes("'/api/v1/tts/indic'"), "Kannada routes to the local Indic Tiny TTS endpoint without key");
+    assert(!sw.includes("verba"), "service worker has no Verba routing");
   }
 
   section('6. Key is never logged or returned in errors');

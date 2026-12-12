@@ -320,8 +320,8 @@ async function testRateChange05x() {
   // Verify targetStart unchanged (anchored to video timeline)
   assertEq(seg2.targetStart, origTargetStart2, 'seg-2 targetStart unchanged');
   
-  // Verify targetEnd was stretched (duration doubled at 0.5x)
-  assertClose(seg2.targetEnd, seg2.targetStart + origDur2 / 0.5, 0.01, 'targetEnd stretched 2x at 0.5x rate');
+  // targetEnd is video-time and stays unscaled; only audio.playbackRate changes.
+  assertClose(seg2.targetEnd, origTargetEnd2, 0.01, 'targetEnd unchanged at 0.5x (video-time)');
   
   // Verify the currently playing segment has playbackRate = 0.5
   assertEq(seg1.audio.playbackRate, 0.5, 'playing segment playbackRate = 0.5');
@@ -358,8 +358,8 @@ async function testRateChange2x() {
   // Verify targetStart unchanged
   assertEq(seg2.targetStart, origTargetStart2, 'seg-2 targetStart unchanged');
   
-  // Verify targetEnd was compressed (duration halved at 2x)
-  assertClose(seg2.targetEnd, seg2.targetStart + origDur2 / 2, 0.01, 'targetEnd compressed 2x at 2x rate');
+  // targetEnd is video-time and stays unscaled; only audio.playbackRate changes.
+  assertClose(seg2.targetEnd, origTargetEnd2, 0.01, 'targetEnd unchanged at 2x (video-time)');
   
   // Verify the currently playing segment has playbackRate = 2
   assertEq(seg1.audio.playbackRate, 2, 'playing segment playbackRate = 2');
@@ -401,17 +401,16 @@ async function testRateChangeDuringPlayback() {
   // seg-1 (playing) should have playbackRate = 0.5
   assertEq(seg1.audio.playbackRate, 0.5, 'playing segment playbackRate updated to 0.5');
   
-  // seg-2 and seg-3 (ready) should have targetEnd stretched
-  assertClose(seg2.targetEnd, seg2.targetStart + origDur2 / 0.5, 0.01, 'seg-2 targetEnd stretched');
-  assertClose(seg3.targetEnd, seg3.targetStart + origDur3 / 0.5, 0.01, 'seg-3 targetEnd stretched');
+  // targetEnd is video-time and stays unscaled for ready segments too.
+  assertClose(seg2.targetEnd, seg2.targetStart + origDur2, 0.01, 'seg-2 targetEnd unchanged');
+  assertClose(seg3.targetEnd, seg3.targetStart + origDur3, 0.01, 'seg-3 targetEnd unchanged');
   
   // targetStart should remain unchanged (anchored to video timeline)
   assertEq(seg2.targetStart, origTargetStart2, 'seg-2 targetStart unchanged');
   assertEq(seg3.targetStart, origTargetStart3, 'seg-3 targetStart unchanged');
   
-  // seg-1 (playing) targetEnd also stretched
-  const origDur1 = 13 - seg1.targetStart; // original targetEnd was 13
-  assertClose(seg1.targetEnd, seg1.targetStart + origDur1 / 0.5, 0.01, 'seg-1 targetEnd also stretched');
+  // seg-1 (playing) targetEnd is also video-time and unchanged.
+  assertClose(seg1.targetEnd, 13, 0.01, 'seg-1 targetEnd unchanged');
   
   // Advance video time past seg-1's new targetEnd and tick - seg-1 should complete
   // new targetEnd = seg1.targetStart + origDur1/0.5 = 9.7 + (13-9.7)/0.5 = 9.7 + 6.6 = 16.3
@@ -453,7 +452,7 @@ async function testRateChangeWithSeek() {
   
   // Verify seg-2 was updated (same generation)
   assert(seg2.generation === originalGen, 'seg-2 still same generation after ratechange');
-  assertClose(seg2.targetEnd, seg2.targetStart + origDur2 / 0.5, 0.01, 'seg-2 stretched at 0.5x');
+  assertClose(seg2.targetEnd, origTargetEnd2, 0.01, 'seg-2 targetEnd unchanged at 0.5x');
   assertEq(seg2.targetStart, origTargetStart2, 'seg-2 targetStart unchanged');
   
   // Now simulate a seek (which triggers generation increment via flush)
@@ -472,11 +471,56 @@ async function testRateChangeWithSeek() {
   env.controller.scheduler.stopTickMonitor();
 }
 
+async function testRepeatedRateChangeDoesNotCompound() {
+  section('Repeated ratechange does not compound targetEnd');
+  const env = createEnv({ withController: true, fakeClock: true });
+  env.controller.scheduler.setVideo(env.video);
+
+  env.video.currentTime = 5;
+  addPendingSegment(env, 'seg-1', 'Segment', 10, 13, 3);
+  const seg = env.controller.scheduler.segments.find(s => s.id === 'seg-1');
+  const baseDur = seg.targetEnd - seg.targetStart;
+
+  env.controller.handleRateChange(0.5);
+  assertClose(seg.targetEnd, seg.targetStart + baseDur, 0.01, '0.5x leaves video-time span unchanged');
+
+  // A second 0.5x event must not change the video-time span.
+  env.controller.handleRateChange(0.5);
+  assertClose(seg.targetEnd, seg.targetStart + baseDur, 0.01, 'repeated 0.5x does not change span');
+
+  // Returning to 1x leaves the video-time span unchanged.
+  env.controller.handleRateChange(1.0);
+  assertClose(seg.targetEnd, seg.targetStart + baseDur, 0.01, 'returning to 1x leaves span unchanged');
+
+  env.controller.scheduler.stopTickMonitor();
+}
+
+async function testPendingSegmentUsesCurrentRate() {
+  section('Pending segment plays at the current rate after ratechange');
+  const env = createEnv({ withController: true, fakeClock: true });
+  env.controller.scheduler.setVideo(env.video);
+
+  env.video.currentTime = 5;
+  addPendingSegment(env, 'seg-1', 'Segment', 10, 13, 3);
+
+  env.controller.handleRateChange(0.5);
+  env.video.currentTime = 10;
+  env.controller.scheduler.tick();
+
+  const seg = env.controller.scheduler.segments.find(s => s.id === 'seg-1');
+  assertEq(seg.state, 'playing', 'segment is playing');
+  assertEq(seg.audio.playbackRate, 0.5, 'pending segment plays at 0.5x, not reset to 1.0');
+
+  env.controller.scheduler.stopTickMonitor();
+}
+
 async function run() {
   await testRateChange05x();
   await testRateChange2x();
   await testRateChangeDuringPlayback();
   await testRateChangeWithSeek();
+  await testRepeatedRateChangeDoesNotCompound();
+  await testPendingSegmentUsesCurrentRate();
 
   console.log(`\n${'='.repeat(60)}`);
   console.log(`RATECHANGE TESTS: ${_pass} passed, ${_fail} failed`);

@@ -27,7 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv()  # reads backend/.env when run outside containers
 
-from app.routers import translate, piper, tts, asr, telemetry  # noqa: E402  (after dotenv)
+from app.routers import translate, piper, indic_tts, tts, asr, telemetry  # noqa: E402  (after dotenv)
 
 HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8000"))
@@ -35,8 +35,23 @@ PORT = int(os.getenv("PORT", "8000"))
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import threading
+
     from app.services import piper_tts
     await piper_tts.startup()
+
+    # Warm the local translation model in the background so the first caption
+    # does not pay the one-time model download/load cost.
+    def _warm_local_translate():
+        try:
+            from app.services import local_translate_service
+            if local_translate_service.is_available():
+                local_translate_service.translate("warmup", "kn-IN")
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_local_translate, daemon=True).start()
+
     yield
     piper_tts.shutdown()
 
@@ -45,15 +60,23 @@ app = FastAPI(title="AakashVani Local Engine", version="3.0", lifespan=lifespan)
 
 # Chrome extensions send Origin: chrome-extension://<id>; MV3 fetches from the
 # popup/content script need permissive CORS since the origin is opaque.
+# Content scripts run inside the YouTube page, so their fetches carry the
+# YouTube origin and must be allowed explicitly (host_permissions do not
+# bypass CORS for content-script fetches).
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^chrome-extension://.*$|^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origin_regex=(
+        r"^chrome-extension://.*$"
+        r"|^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        r"|^https://([a-z0-9-]+\.)*youtube\.com$"
+    ),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 app.include_router(translate.router)
 app.include_router(piper.router)
+app.include_router(indic_tts.router)
 app.include_router(tts.router)
 app.include_router(asr.router)
 app.include_router(telemetry.router)
@@ -90,14 +113,12 @@ def _asr_fields() -> dict:
 
 @app.get("/api/v1/health", tags=["Health"])
 async def health():
-    from app.services import piper_tts
+    from app.services import piper_tts, indic_tiny_tts_service, local_translate_service
 
     has_sarvam = bool(os.getenv("SARVAM_API_KEY") or os.getenv("HF_TOKEN"))
-    # structured health: healthy if Piper voice loaded, unavailable otherwise
-    if piper_tts.is_loaded():
-        health_status = "healthy"
-    else:
-        health_status = "unavailable"
+    # structured health: healthy if at least one local TTS backend is available
+    local_ready = piper_tts.is_loaded() or indic_tiny_tts_service.is_available()
+    health_status = "healthy" if local_ready else "unavailable"
 
     return {
         "status": health_status,
@@ -110,6 +131,10 @@ async def health():
         "piper_tts_current_lang": piper_tts.current_language(),
         "piper_tts_loading": piper_tts.is_loading(),
         "piper_voices_available": piper_models_available(),
+        "indic_tts_available": indic_tiny_tts_service.is_available(),
+        "indic_tts_languages": indic_tiny_tts_service.supported_languages(),
+        "local_translate_available": local_translate_service.is_available(),
+        "local_translate_languages": local_translate_service.supported_languages(),
         "sarvam_tts_configured": has_sarvam,
         "sarvam_tts_model": _sarvam_tts_model(),
         "asr_available": _asr_fields()["asr_available"],
