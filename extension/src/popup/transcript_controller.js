@@ -113,22 +113,28 @@ function _wordPrefixLen(wa, wb) {
 }
 
 // Bug 11 fix: the committed chain accumulates residual commits, so a windowed
-// cue's re-shown prefix can sit anywhere in recent history — not just at the
-// index-0 prefix or the exact chain tail. Find the LONGEST prefix of the new
-// window that appears as a contiguous run in the committed chain, preferring
-// the most recent occurrence (rightmost start) so stale matches don't win.
+// cue's re-shown prefix can sit at the committed chain's head (full re-show of
+// the window) or its tail (sliding-window overlap). A match in an arbitrary
+// MIDDLE position is not proof the words were already spoken (a common phrase
+// like "the government" recurs throughout speech), so only head and tail
+// anchors are honored, and a single-word match never anchors a strip.
 function _recentRunAnchor(committedW, newWords) {
   const maxLen = Math.min(committedW.length, newWords.length);
-  if (maxLen === 0) return 0;
+  if (maxLen < 2) return 0;
   let best = 0;
-  for (let s = committedW.length - 1; s >= 0; s--) {
-    const cap = Math.min(maxLen, committedW.length - s);
-    if (cap <= best) continue;
-    let j = 0;
-    while (j < cap && _normWord(committedW[s + j]) === _normWord(newWords[j])) j++;
-    if (j > best) best = j;
-    if (best === maxLen) break;
+  // Tail anchor: newWords starts with the LAST j words of committedW.
+  for (let j = 2; j <= maxLen; j++) {
+    let ok = true;
+    const off = committedW.length - j;
+    for (let k = 0; k < j; k++) {
+      if (_normWord(committedW[off + k]) !== _normWord(newWords[k])) { ok = false; break; }
+    }
+    if (ok) best = Math.max(best, j);
   }
+  // Head anchor: newWords starts with the FIRST j words of committedW.
+  let h = 0;
+  while (h < maxLen && _normWord(committedW[h]) === _normWord(newWords[h])) h++;
+  if (h >= 2) best = Math.max(best, h);
   return best;
 }
 
@@ -250,6 +256,51 @@ class TranscriptController {
     this.onHealthChange = null;        // (health) => void
     this.onError = null;               // (error) => void
     this.onSpeculativeTranslate = null; // (text, caption) => Promise<{audioBase64, durationSeconds}> — start translate+TTS early on growth
+    this.onTimerCommit = null;         // (segments) => void — fired when the commit timer commits pending text
+
+    // Stability timers only exist inside reconcile(); a caption that goes
+    // quiet while pending would otherwise never commit. The commit timer
+    // guarantees pending text commits by MAX_STABILITY_MS (soft) or
+    // HARD_CAP_STABILITY_MS (absolute) even if no further caption arrives.
+    this._commitTimer = null;
+    this._lastCaption = null;
+  }
+
+  _clearCommitTimer() {
+    if (this._commitTimer) {
+      clearTimeout(this._commitTimer);
+      this._commitTimer = null;
+    }
+  }
+
+  _armCommitTimer() {
+    this._clearCommitTimer();
+    if (!this.uncommitted) return;
+    const now = Date.now();
+    const firstSeen = this.uncommittedFirstSeen || now;
+    const maxAt = firstSeen + this.config.MAX_STABILITY_MS;
+    const hardAt = firstSeen + this.config.HARD_CAP_STABILITY_MS;
+    // Before the soft deadline: wake at the soft deadline. After it passed
+    // (e.g. stability criteria not met yet): wake at the hard cap, which
+    // commits unconditionally.
+    const fireAt = now < maxAt ? maxAt : hardAt;
+    const delay = Math.max(0, fireAt - now);
+    this._commitTimer = setTimeout(() => {
+      this._commitTimer = null;
+      const caption = this._lastCaption || { text: this.uncommitted, startTime: null };
+      const segs = this._checkStability(caption);
+      if (segs && segs.length) {
+        if (typeof this.onTimerCommit === 'function') {
+          try { this.onTimerCommit(segs); } catch (e) {
+            console.warn('[AakashVani] onTimerCommit failed:', e);
+          }
+        }
+      } else if (this.uncommitted) {
+        // Word gate not met yet — re-arm toward the hard cap.
+        this._armCommitTimer();
+      }
+    }, delay);
+    if (typeof this._commitTimer.unref === 'function') this._commitTimer.unref();
   }
 
   // ---------------------------------------------------------------
@@ -314,6 +365,7 @@ class TranscriptController {
   //      previous cue is committed if stable, or discarded if unstable.
   reconcile(caption) {
     if (!caption) return null;
+    this._lastCaption = caption;
 
     const { text, startTime } = caption;
     const newWords = _tokens(text);
@@ -368,6 +420,12 @@ class TranscriptController {
         );
         residualToAppend = residualWords.slice(overlap).join(' ');
       }
+      // Note: a new cue sharing no words with the pending passage is still
+      // APPENDED, not swapped in. YouTube's rolling captions emit consecutive
+      // no-overlap cues for continuous speech (verified against live logs:
+      // "1969," → "a young Christian" → "convert" …), so replacing here would
+      // silently discard spoken words. The commit timer bounds how long an
+      // accumulated passage can linger uncommitted.
       if (this.uncommitted && residualToAppend) {
         this.uncommitted = this.uncommitted + ' ' + residualToAppend;
       } else if (residualToAppend) {
@@ -486,6 +544,10 @@ class TranscriptController {
     if (segmentsFromStability) segments.push(...segmentsFromStability);
 
     this._log('debug', `reconcile: relation=${relation}, committed=${this.committedPrefix.slice(0,40)}, pending=${this.uncommitted.slice(0,40)}`);
+
+    // Re-arm the commit timer: guarantees commitment even if this caption is
+    // the last one that ever arrives (static text, speech pause).
+    this._armCommitTimer();
 
     return segments.length > 0 ? segments : null;
   }
@@ -885,6 +947,7 @@ class TranscriptController {
   // Reset all state for seek/video navigation. Clears committed prefix,
   // uncommitted text, and all non-playing segments.
   reset() {
+    this._clearCommitTimer();
     this.committedPrefix = '';
     this.committedWords = [];
     this.uncommitted = '';

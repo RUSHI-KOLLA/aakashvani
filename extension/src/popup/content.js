@@ -52,26 +52,16 @@
     );
   }
 
-  // YouTube UI strings that should never be spoken (expanded from transcript_controller)
+  // YouTube UI strings that should never be spoken. Anchored match only:
+  // the whole caption must BE a UI label. Substring matching was removed —
+  // it rejected ordinary speech containing "like", "about", "share", "cc",
+  // "audio", "press", etc., silently deleting real dialogue from the dub.
   const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \(auto-generated\)|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
-  // Also detect UI strings embedded in longer text - check for substrings
-  const YOUTUBE_UI_SUBSTRINGS = [
-    'subtitles', 'caption', 'cc', 'auto-generated', 'english (auto-generated)',
-    'click for settings', 'settings', 'audio', 'quality', 'speed', 'theater',
-    'full screen', 'exit full screen', 'show transcript', 'hide transcript',
-    'autoplay', 'shuffle', 'like', 'dislike', 'share', 'save', 'download',
-    'about', 'press', 'question mark to access'
-  ];
 
   function isYouTubeUI(text) {
     const t = (text || '').trim();
     if (!t) return true;
     if (YOUTUBE_UI_STRINGS.test(t)) return true;
-    // Check for UI substrings embedded in longer text (case-insensitive)
-    const lower = t.toLowerCase();
-    for (const ui of YOUTUBE_UI_SUBSTRINGS) {
-      if (lower.includes(ui.toLowerCase())) return true;
-    }
     // Must contain at least one letter or digit
     if (!/[\p{L}\p{N}]/u.test(t)) return true;
     return false;
@@ -361,6 +351,16 @@
 
     // The full display text at dispatch time is the reference for the next
     // diff. This prevents re-speaking the overlapping tail of a sliding window.
+    //NOTE: assigned AFTER the duplicate early-return below so a dispatch that
+    //gets dropped as a duplicate does not become the reference for later diffs.
+    if (_recentIds.has(id)) {
+      state.pendingText = '';
+      state.pendingRelation = '';
+      state.pendingStart = null;
+      state.pendingEnd = null;
+      clearStateTimer(state);
+      return;
+    }
     _lastDispatchedDisplay = state.displayText || text;
     state.lastSpokenDisplay = _lastDispatchedDisplay;
     state.pendingText = '';
@@ -369,7 +369,6 @@
     state.pendingEnd = null;
     clearStateTimer(state);
 
-    if (_recentIds.has(id)) return;
     rememberId(id);
     state.lastDispatchedId = id;
 

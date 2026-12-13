@@ -297,6 +297,40 @@ async function prepareCheckpoint(lang, backend = 'piper') {
   return { ok: false, error: 'checkpoint download timed out' };
 }
 
+// ---- Proactive language warm-up (single-flight per language) ----
+const _warmingLanguages = new Set();
+async function warmLanguage(language, backend) {
+  if (!language) return { ok: false, error: 'no language' };
+  if (_warmingLanguages.has(language)) return { ok: true, skipped: true };
+  _warmingLanguages.add(language);
+  const result = { ok: true, translator: null, checkpoint: null };
+  try {
+    // 1) Warm the offscreen Chrome Translator for the target language.
+    try {
+      await ensureOffscreenDocument();
+      result.translator = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: 'PREPARE_TRANSLATOR', language }, (resp) => {
+          if (chrome.runtime.lastError) return resolve(false);
+          resolve(!!(resp && resp.ok));
+        });
+      });
+    } catch (_) {
+      result.translator = false;
+    }
+    // 2) Kick off Piper/Indic checkpoint preparation in the background
+    //    (fire-and-forget: it polls the backend until ready on its own).
+    if (backend !== 'sarvam') {
+      prepareCheckpoint(language, backend || 'piper')
+        .then((r) => { console.log(`[AakashVani] warm-up ${language}: checkpoint ${r && r.ok ? 'ready' : 'pending/failed'}`); })
+        .catch(() => {});
+      result.checkpoint = 'started';
+    }
+  } finally {
+    _warmingLanguages.delete(language);
+  }
+  return result;
+}
+
 // ---- ASR fallback: capture active-tab audio → local Whisper transcription ----
 // Flow (user gesture required):
 //   popup toggle (ASR_ENABLE) → tabCapture.getMediaStreamId → offscreen document
@@ -487,6 +521,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       } else if (msg.type === 'ASR_DISABLE') {
         sendResponse(await stopASR());
+
+      } else if (msg.type === 'PREPARE_LANGUAGE') {
+        warmLanguage(msg.language, msg.backend)
+          .then((r) => sendResponse(r))
+          .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
 
       } else if (msg.type === 'ASR_CHUNK') {
         // Fire-and-forget: offscreen capture continues while transcription runs.

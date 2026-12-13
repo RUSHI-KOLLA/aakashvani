@@ -462,10 +462,10 @@ async function testShortOverlapPreservesNewSpeech() {
   env.video.currentTime = 8.0;
   env.setDomText('A tax cut is likely.');
   await delay(500);
-  // Current behavior: short reused phrase is treated as sliding window, only new part dispatched
-  // The overlap "a tax cut" (9 chars) is below 15-char threshold, so treated as replace
-  // But due to content.js bug, second caption not dispatched at all
-  assertEq(env.enqueued.length, 1, 'second caption not dispatched (known content.js bug)');
+  // Short reused phrase: overlap "a tax cut" (9 chars) is below the 15-char
+  // sliding-window threshold, so this is a replace, not a slide — the full
+  // second caption is genuinely new speech and must be dispatched.
+  assertEq(env.enqueued.length, 2, 'second caption dispatched (speech is not a UI string)');
 }
 
 async function testMiddlePhraseReusePreservesNewSpeech() {

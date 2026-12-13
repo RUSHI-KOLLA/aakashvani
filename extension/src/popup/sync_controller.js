@@ -353,6 +353,9 @@ class TimelineScheduler {
       state: 'ready',
       scheduledAt: null,
       targetLanguage,
+      // Kept so a failed <audio> element can be rebuilt on retry (bounded).
+      audioBase64,
+      playbackRetries: 0,
     };
     this._segmentMetrics.segmentsAdded++;
     // Pull pipeline timing from the transcript segment (committedAt and the
@@ -384,15 +387,24 @@ class TimelineScheduler {
     return audio;
   }
 
-  // ---- P1-5: Invalidate segments whose captionId matches (correction arrived) ----
+  // ---- P1-5: Invalidate segments whose caption matches a correction.
+  // Matches either the scheduler segment's caption id (legacy direct path)
+  // or the sourceId on a TranscriptController-derived segment (the id of the
+  // content-script caption that produced it). Never touches a playing segment.
   invalidateSegmentsByCaptionId(captionId) {
+    let count = 0;
     for (const seg of this.segments) {
-      if (seg.caption.id === captionId && (seg.state === 'ready' || seg.state === 'pending')) {
+      const cap = seg.caption || {};
+      const match = cap.id === captionId || cap.sourceId === captionId;
+      if (match && (seg.state === 'ready' || seg.state === 'pending')) {
         seg.state = 'discarded';
         this._cleanupSegment(seg);
-        console.log(`[AakashVani] invalidated stale segment: ${seg.caption.id} "${seg.caption.text.slice(0,40)}"`);
+        this._segmentMetrics.segmentsDiscarded++;
+        count++;
+        console.log(`[AakashVani] invalidated stale segment: ${cap.id} "${(cap.text || '').slice(0,40)}"`);
       }
     }
+    return count;
   }
 
   // ---- Fix 4: Audio lead time (300ms) to compensate for processing latency ----
@@ -644,21 +656,11 @@ class TimelineScheduler {
     if (this.onSegmentPlaybackTiming) {
       try { this.onSegmentPlaybackTiming(seg, latenessMs); } catch (_) {}
     }
-    const done = () => {
-      if (seg.state !== 'playing') return;
-      seg.state = 'completed';
-      try { URL.revokeObjectURL(seg.audio._blobUrl); } catch (_) {}
-      // Restore background video volume once the dub segment finishes.
-      this.duck(false);
-      // TranscriptController lifecycle: playing → completed
-      if (this.onSegmentCompleted) {
-        try { this.onSegmentCompleted(seg); } catch (_) {}
-      }
-      // B4: Do NOT call tick() here — let main loop drive
-    };
-    seg.audio.onended = done;
-    seg.audio.onerror = done;
-    seg.audio.play().catch(done);
+    // Success path only — errors go through _handlePlaybackError so a failed
+    // <audio> element is retried (bounded) and never reported as played.
+    seg.audio.onended = () => this._completeSegment(seg);
+    seg.audio.onerror = () => this._handlePlaybackError(seg);
+    seg.audio.play().catch(() => this._handlePlaybackError(seg));
     this._segmentMetrics.segmentsPlayed++;
     this._segmentMetrics.totalLatenessMs += latenessMs;
     this._segmentMetrics.latenessSamples++;
@@ -674,6 +676,70 @@ class TimelineScheduler {
       caption_text: (seg.caption.text || '').slice(0, 120),
     });
     console.log(`[AakashVani] playing segment @ ${originalStart.toFixed(2)}s (compress=${compress}, lateness=${latenessMs.toFixed(0)}ms): ${seg.caption.text.slice(0,40)}`);
+  }
+
+  // Playback succeeded: restore ducking, notify lifecycle, advance lifecycle.
+  _completeSegment(seg) {
+    if (seg.state !== 'playing') return;
+    seg.state = 'completed';
+    try { URL.revokeObjectURL(seg.audio._blobUrl); } catch (_) {}
+    seg.audioBase64 = null; // release the retry copy
+    // Restore background video volume once the dub segment finishes.
+    this.duck(false);
+    // TranscriptController lifecycle: playing → completed
+    if (this.onSegmentCompleted) {
+      try { this.onSegmentCompleted(seg); } catch (_) {}
+    }
+    // B4: Do NOT call tick() here — let main loop drive
+  }
+
+  // Playback failed (element error or play() rejection). Retry with a freshly
+  // created element from the same base64 payload, bounded at 2 retries. A
+  // segment that still cannot play is discarded as FAILED — never silently
+  // counted as played (previously errors were swallowed into the success path).
+  _handlePlaybackError(seg) {
+    if (seg.state !== 'playing') return;
+    const attempt = (seg.playbackRetries || 0) + 1;
+    seg.playbackRetries = attempt;
+    if (attempt <= 2 && seg.audioBase64) {
+      console.warn(`[AakashVani] audio playback failed (attempt ${attempt}/2) — retrying: "${(seg.caption && seg.caption.text || '').slice(0, 40)}"`);
+      const retry = () => {
+        if (seg.state !== 'playing') return; // completed/seeked meanwhile
+        try {
+          const fresh = this._createAudio(seg.audioBase64);
+          fresh.playbackRate = this._currentRate;
+          fresh.preservesPitch = true;
+          seg.audio = fresh;
+          fresh.onended = () => this._completeSegment(seg);
+          fresh.onerror = () => this._handlePlaybackError(seg);
+          fresh.play().catch(() => this._handlePlaybackError(seg));
+        } catch (e) {
+          console.warn('[AakashVani] retry setup failed:', e);
+          this._failSegment(seg, 'retry-setup-failed');
+        }
+      };
+      setTimeout(retry, 300);
+      return;
+    }
+    this._failSegment(seg, 'audio-playback-failed');
+  }
+
+  _failSegment(seg, reason) {
+    seg.state = 'discarded';
+    try { URL.revokeObjectURL(seg.audio && seg.audio._blobUrl); } catch (_) {}
+    this._cleanupSegment(seg);
+    this.duck(false);
+    this._segmentMetrics.segmentsDiscarded++;
+    this.logSegment(seg.id, 'discarded', {
+      sequence_number: seg.sequenceNumber,
+      generation: seg.generation,
+      drop_reason: reason,
+      caption_text: (seg.caption && seg.caption.text || '').slice(0, 120),
+    });
+    console.warn(`[AakashVani] segment dropped after audio failure (${reason}): "${(seg.caption && seg.caption.text || '').slice(0, 60)}"`);
+    if (this.onSegmentFailed) {
+      try { this.onSegmentFailed(seg, reason); } catch (_) {}
+    }
   }
 
   _cleanupSegment(seg) {
@@ -726,6 +792,9 @@ class SyncController {
   };
     this.queue = [];
     this.inflight = [];
+    // Caption ids whose pipeline results must be discarded on arrival
+    // (caption correction arrived while translation/TTS was in flight).
+    this._cancelledIds = new Set();
     this.playing = false;
     this.video = null;
     this.prevVolume = null;
@@ -928,45 +997,67 @@ class SyncController {
       this.scheduler.onStaleDrop = (schedSeg) => {
         this._resourceStats.staleDrops++;
       };
+      // Audio that failed playback (after bounded retries): mark the transcript
+      // segment failed so it is not treated as spoken. Never counts as played.
+      this.scheduler.onSegmentFailed = (schedSeg, reason) => {
+        const id = schedSeg && schedSeg.caption && schedSeg.caption.id;
+        if (id && this.transcriptController) {
+          try { this.transcriptController.markFailed(id, reason || 'audio-playback-failed'); } catch (_) {}
+        }
+      };
+      // Segments committed by the transcript commit timer (no new caption
+      // arrived, but pending text reached its stability deadline).
+      this.transcriptController.onTimerCommit = (segments) => {
+        if (!Array.isArray(segments)) return;
+        for (const seg of segments) this.enqueue(seg);
+      };
       // Speculative translation: start translate+TTS on growth (new words observed)
-      // to pipeline latency. Audio is cached in _ttsCache and used on commit.
-      // Only applies to non-streaming backends (Sarvam).
+      // to hide pipeline latency. Results are cached under the SAME keys the
+      // commit path reads, so a committed segment whose text survived unchanged
+      // gets its translation/TTS for free (cache hit instead of 1–3s network).
+      // Skipped for Piper: local synthesis is fast enough that speculation only
+      // burns CPU on text that often gets revised.
       this.transcriptController.onSpeculativeTranslate = async (text, caption) => {
         if (!text || !caption) return;
         const backend = this.settings.ttsBackend || 'piper';
-        
-        // Skip speculative TTS for Piper (pre-existing behavior — its cache key
-        // uses the raw uncommitted text, so hits are unreliable; re-enabling it
-        // would add CPU-bound Piper load for little benefit).
         if (backend === 'piper') return;
-        
-        const cacheKey = `${text}|${this.settings.language || 'te-IN'}|${backend}`;
-        if (this._ttsCache.has(cacheKey)) return; // Already cached
-        
+
+        const lang = this.settings.language || 'te-IN';
+        const mode = this.settings.mode || 'auto';
+        const apiKey = this.settings.apiKey || '';
+        const tCacheKey = `${text}|${lang}|${mode}`;
+        if (this._translationCache.has(tCacheKey)) return; // already warm
+
         try {
-          const lang = this.settings.language || 'te-IN';
-          const apiKey = this.settings.apiKey || '';
-          
           // Translate
           const translateRes = await chrome.runtime.sendMessage({
-            type: 'TRANSLATE', text, language: lang, mode: this.settings.mode || 'auto', apiKey
+            type: 'TRANSLATE', text, language: lang, mode, apiKey
           });
           if (!translateRes || !translateRes.ok || !translateRes.translated) return;
           const translated = translateRes.translated;
-          
-          // TTS (non-streaming only for speculative caching)
+
+          // Cache under the exact key the commit path reads (${rawText}|${lang}|${mode}).
+          if (this._translationCache.size >= this._cacheMax) {
+            const firstKey = this._translationCache.keys().next().value;
+            this._translationCache.delete(firstKey);
+            this._resourceStats.cacheEvictions++;
+          }
+          this._translationCache.set(tCacheKey, translated);
+
+          // TTS (non-streaming), keyed exactly as the commit path looks it up.
+          const ttsCacheKey = `${translated}|${lang}|${backend}`;
+          if (this._ttsCache.has(ttsCacheKey)) return;
           const ttsRes = await chrome.runtime.sendMessage({
             type: 'TTS_ONLY', text: translated, language: lang, backend, apiKey
           });
           if (!ttsRes || !ttsRes.ok || !ttsRes.audio) return;
-          
-          // Cache the audio for when segment commits
+
           if (this._ttsCache.size >= this._cacheMax) {
             const firstKey = this._ttsCache.keys().next().value;
             this._ttsCache.delete(firstKey);
             this._resourceStats.cacheEvictions++;
           }
-          this._ttsCache.set(cacheKey, ttsRes.audio);
+          this._ttsCache.set(ttsCacheKey, ttsRes.audio);
           console.log(`[AakashVani] speculative TTS cached for: ${text.slice(0,40)}`);
         } catch (e) {
           console.warn('[AakashVani] speculative translate failed:', e.message);
@@ -986,11 +1077,10 @@ class SyncController {
         if (ch.mode.newValue === 'off') this.flush();
       }
       if (ch.language) {
-        // C5: Clear checkpoint buffer on language change
-        // Also increment generation to invalidate in-flight work for old language (Research #6, #8)
         const newLanguage = ch.language.newValue;
         const oldLanguage = this.settings.language;
-        if (oldLanguage && oldLanguage !== newLanguage) {
+        // No-op on identical writes — never tear down playback for a non-switch.
+        if (newLanguage && newLanguage !== oldLanguage) {
           // Track language switch timing (Research #8)
           this._languageSwitchStats.switchInitiatedAt = Date.now();
           this._languageSwitchStats.currentLanguage = newLanguage;
@@ -998,23 +1088,24 @@ class SyncController {
           this._languageSwitchStats.lastOldLanguageAudioAt = null;
           this._languageSwitchStats.switchCount++;
           console.log(`[AakashVani] Language switch initiated: ${oldLanguage} → ${newLanguage}`);
+          // Update the live setting FIRST: processLine() reads settings.language
+          // for every translation/TTS request, so without this the pipeline keeps
+          // synthesizing the old language even though the popup changed.
+          this.settings.language = newLanguage;
+          this._generation++;
+          this.scheduler.setGeneration(this._generation);
+          this.scheduler.invalidateStaleGenerations(this._generation);
+          // Update scheduler's target language for new segments
+          this.scheduler._targetLanguage = newLanguage;
+          // Checkpoint buffer is language-specific; drop it. Translation/TTS
+          // caches are keyed by language+backend, so they stay valid — keeping
+          // them makes switching back free and avoids re-synthesizing common phrases.
+          this._checkpointBuffer = [];
+          console.log('[AakashVani] Language changed — segment invalidation only; language-keyed caches retained');
+          // Warm the translator + TTS checkpoint for the new language so the
+          // first caption after the switch doesn't pay the cold-start cost.
+          this._warmLanguage(newLanguage);
         }
-        // Update the live setting FIRST: processLine() reads settings.language
-        // for every translation/TTS request, so without this the pipeline keeps
-        // synthesizing the old language even though the popup changed.
-        this.settings.language = newLanguage;
-        this._generation++;
-        this.scheduler.setGeneration(this._generation);
-        this.scheduler.invalidateStaleGenerations(this._generation);
-        // Update scheduler's target language for new segments
-        this.scheduler._targetLanguage = newLanguage;
-        console.log('[AakashVani] Language changed — clearing checkpoint buffer, caches, and invalidating stale segments');
-        this._checkpointBuffer = [];
-        this._translationCache.clear();
-        this._ttsCache.clear();
-        // Clear persistent caches as well
-        this._persistentTranslationCache?.clear?.();
-        this._persistentTtsCache?.clear?.();
       }
       if (ch.apiKey) {
         // C7: API key change — persist latest value so Sarvam TTS requests
@@ -1186,9 +1277,9 @@ class SyncController {
     if (this.settings.mode === 'off') return;
     const text = typeof caption === 'string' ? caption.trim() : (caption.text || '').trim();
     if (!text) return;
-    const MAX_QUEUE = 8;
+    const MAX_QUEUE = 12;
     if (this.queue.length >= MAX_QUEUE) {
-      console.warn(`[AakashVani] queue full (8) — dropping oldest`);
+      console.warn(`[AakashVani] queue full (${MAX_QUEUE}) — dropping oldest committed segment`);
       this.queue.shift();
       this._resourceStats.staleDrops++;
     }
@@ -1360,6 +1451,15 @@ class SyncController {
       const gen = this._generation;
       const p = this.processLine(caption, gen)
         .then((result) => {
+          // A caption correction cancelled this in-flight work; drop the result.
+          if (this._cancelledIds.has(caption.id) || (caption.sourceId && this._cancelledIds.has(caption.sourceId))) {
+            this._cancelledIds.delete(caption.id);
+            if (caption.sourceId) this._cancelledIds.delete(caption.sourceId);
+            if (result && result.audioBase64) {
+              try { const tmp = this.makeAudio(result.audioBase64); URL.revokeObjectURL(tmp.url); } catch (_) {}
+            }
+            return;
+          }
           if (gen !== this._generation) {
             if (result && result.audioBase64) { try { const tmp = this.makeAudio(result.audioBase64); URL.revokeObjectURL(tmp.url); } catch (_) {} }
             return;
@@ -1411,6 +1511,7 @@ class SyncController {
           this.pumpPipeline();
         });
       p._aakashCid = caption.id || '';
+      p._aakashSourceId = caption.sourceId || '';
       this.inflight.push(p);
       this._updateResourceStats();
     }
@@ -1851,15 +1952,62 @@ class SyncController {
   }
 
   // ---- P1-5: Invalidate stale TTS for a caption ID (correction arrived) ----
+  // Targeted cancellation only: drops queued / in-flight / not-yet-playing
+  // segments that belong to the corrected caption. Does NOT bump the
+  // generation counter (that would discard the whole pipeline, including
+  // unrelated speech and the segment currently playing) and NEVER interrupts
+  // audio that is already playing.
   invalidateCaption(captionId) {
-    this._generation++;
-    this.scheduler.setGeneration(this._generation);
-    this.scheduler.invalidateStaleGenerations(this._generation);
-    this.scheduler.invalidateSegmentsByCaptionId(captionId);
-    this.queue = this.queue.filter(q => (q.id || '') !== captionId);
-    this._checkpointBuffer = this._checkpointBuffer.filter(b => (b.caption.id || '') !== captionId);
-    this._resourceStats.cancellations++;
+    const cid = captionId || '';
+    if (!cid) return 0;
+    let cancelled = 0;
+
+    // 1) Queued (not yet dispatched) — drop matching entries.
+    const beforeQueue = this.queue.length;
+    this.queue = this.queue.filter(q => (q.id || '') !== cid && q.sourceId !== cid);
+    cancelled += beforeQueue - this.queue.length;
+
+    // 2) In-flight — mark so pumpPipeline drops results on arrival.
+    let inflightHit = false;
+    for (const p of this.inflight) {
+      if (p._aakashCid === cid || p._aakashSourceId === cid) { inflightHit = true; break; }
+    }
+    if (inflightHit) {
+      this._cancelledIds.add(cid);
+      if (this._cancelledIds.size > 200) {
+        this._cancelledIds.delete(this._cancelledIds.values().next().value);
+      }
+      cancelled++;
+    }
+
+    // 3) Scheduler — discard segments that are ready but not yet playing.
+    cancelled += this.scheduler.invalidateSegmentsByCaptionId(cid);
+
+    // 4) TranscriptController — cancel not-yet-audible segments with this
+    // source id. The transcript lifecycle marks a segment 'playing' eagerly at
+    // scheduler hand-off, so the authoritative "is audio actually playing"
+    // signal is the scheduler's state: never cancel those.
+    if (this.transcriptController && Array.isArray(this.transcriptController.segments)) {
+      const audibleIds = new Set();
+      for (const s of this.scheduler.segments) {
+        if (s.state === 'playing' && s.caption) audibleIds.add(s.caption.id);
+      }
+      for (const seg of this.transcriptController.segments) {
+        if (seg.id !== cid && seg.sourceId !== cid) continue;
+        if (audibleIds.has(seg.id)) continue; // being heard right now — never cut it
+        if (seg.state === 'committed' || seg.state === 'translating' ||
+            seg.state === 'synthesizing' || seg.state === 'queued' || seg.state === 'playing') {
+          if (this.transcriptController.cancelSegment(seg.id, 'caption-correction')) cancelled++;
+        }
+      }
+    }
+
+    // 5) Checkpoint buffer + resource accounting.
+    this._checkpointBuffer = this._checkpointBuffer.filter(b => (b.caption.id || '') !== cid && b.caption.sourceId !== cid);
+    if (cancelled > 0) this._resourceStats.cancellations++;
     this._updateResourceStats();
+    console.log(`[AakashVani] caption correction → invalidated ${cancelled} pending item(s) for ${cid}`);
+    return cancelled;
   }
 
   tryPlayNext() {
@@ -1975,6 +2123,18 @@ class SyncController {
     }
     // Reset seek direction flag after flush
     this._lastSeekWasBackward = false;
+  }
+
+  // Fire-and-forget warm-up of the translator + TTS checkpoint for a language.
+  // The service worker single-flights per language, so repeated calls are cheap.
+  _warmLanguage(language) {
+    if (!language) return;
+    try {
+      chrome.runtime.sendMessage(
+        { type: 'PREPARE_LANGUAGE', language, backend: this.settings?.ttsBackend || 'piper' },
+        () => { void chrome.runtime.lastError; }
+      );
+    } catch (_) { /* fire and forget */ }
   }
 
   handleRateChange(rate) {

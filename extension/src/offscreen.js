@@ -34,8 +34,10 @@ function classifyCloudError(err) {
   return makeError(ERR_CLOUD_SERVER, `Translation service error: ${msg}`);
 }
 
-let _translator = null;
-let _translatorLang = null;
+// Per-language translators, bounded (LRU-ish: oldest inserted evicted first).
+// Keeps recently used languages hot so switching back is instant.
+const _translators = new Map();
+const TRANSLATOR_CACHE_MAX = 3;
 let _apiChecked = false;
 let _apiAvailable = false;
 // When Chrome's model is still downloading, skip it for a while so every
@@ -74,7 +76,13 @@ function _withTimeout(promise, ms, code, message) {
 async function _getTranslator(targetLang) {
   const code = CHROME_LANG[targetLang];
   if (!code) throw makeError(ERR_LOCAL_UNSUPPORTED, `Unsupported target language: ${targetLang}`);
-  if (_translator && _translatorLang === code) return _translator;
+  const cached = _translators.get(code);
+  if (cached) {
+    // Refresh recency for the simple LRU eviction below.
+    _translators.delete(code);
+    _translators.set(code, cached);
+    return cached;
+  }
   if (Date.now() < _chromeUnavailableUntil) {
     throw makeError(ERR_LOCAL_UNAVAILABLE, `Chrome Translator model for en→${code} is still downloading`);
   }
@@ -98,15 +106,16 @@ async function _getTranslator(targetLang) {
     throw makeError(ERR_LOCAL_UNAVAILABLE, 'No available adapters');
   }
 
+  let translator;
   try {
     if (typeof TranslatorAPI.create === 'function') {
-      _translator = await _withTimeout(
+      translator = await _withTimeout(
         TranslatorAPI.create({ sourceLanguage: 'en', targetLanguage: code }),
         3000, ERR_LOCAL_UNAVAILABLE,
         `Chrome Translator model for en→${code} is not ready (download in progress)`,
       );
     } else if (typeof TranslatorAPI.createTranslator === 'function') {
-      _translator = await _withTimeout(
+      translator = await _withTimeout(
         TranslatorAPI.createTranslator({ sourceLanguage: 'en', targetLanguage: code }),
         3000, ERR_LOCAL_UNAVAILABLE,
         `Chrome Translator model for en→${code} is not ready (download in progress)`,
@@ -122,8 +131,12 @@ async function _getTranslator(targetLang) {
     if (e.code) throw e;
     throw makeError(ERR_LOCAL_INIT_FAILED, `Translator initialization failed: ${e.message || e}`);
   }
-  _translatorLang = code;
-  return _translator;
+  _translators.set(code, translator);
+  if (_translators.size > TRANSLATOR_CACHE_MAX) {
+    const oldest = _translators.keys().next().value;
+    _translators.delete(oldest);
+  }
+  return translator;
 }
 
 async function translateWithChrome(text, targetLang) {
@@ -190,6 +203,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   // ASR lifecycle (tab capture) — handles its own types, falls through otherwise
   const asrHandled = handleOffscreenMessage(msg, sendResponse);
   if (asrHandled !== null) return asrHandled;
+
+  // Proactive warm-up for a language switch: create/refresh the translator
+  // now so the first caption in the new language doesn't pay the cold start.
+  if (msg.type === 'PREPARE_TRANSLATOR') {
+    (async () => {
+      try {
+        await _getTranslator(msg.language);
+        sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({ ok: false, error: (e && e.message) ? e.message : String(e) });
+      }
+    })();
+    return true;
+  }
 
   if (msg.type !== 'EXECUTE_TRANSLATE') return false;
 
