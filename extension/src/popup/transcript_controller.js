@@ -609,6 +609,14 @@ class TranscriptController {
     return [segment];
   }
 
+  // Force-commit pending text (used for caption sources whose text is final,
+  // e.g. replay cues read from the stored timeline — there is nothing to wait
+  // for and no revision can arrive).
+  forceCommit(caption, reason = 'forced') {
+    if (!this.uncommitted) return null;
+    return this._commitPending(caption, reason);
+  }
+
   _checkStability(caption) {
     const now = Date.now();
     const pending = this.uncommitted;
@@ -667,6 +675,7 @@ class TranscriptController {
       sourceId: sourceCaption ? sourceCaption.id : null,
       startTime: sourceCaption && sourceCaption.startTime != null ? sourceCaption.startTime : null,
       endTime: sourceCaption && sourceCaption.endTime != null ? sourceCaption.endTime : null,
+      fixedStart: sourceCaption ? sourceCaption.fixedStart : undefined,
       duration: sourceCaption && sourceCaption.duration != null ? sourceCaption.duration :
         (sourceCaption && sourceCaption.startTime != null ? 3 : null),
       estimatedStart: sourceCaption && sourceCaption.startTime != null
@@ -975,7 +984,7 @@ class TranscriptController {
 
 // YouTube includes non-speech annotations such as [Music], (applause), and
 // musical-note glyphs in caption text. Strip them so TTS never speaks them.
-const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^\]]*\]|\([^)]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^)]*\)/gi;
+const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^\]]*\]|\([^)]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^)]*\)/gi;
 function cleanCaptionText(text) {
   return (text || '')
     .replace(NON_SPEECH_ANNOTATION, ' ')

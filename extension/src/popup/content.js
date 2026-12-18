@@ -43,7 +43,7 @@
 
   // YouTube includes non-speech annotations such as [Music], (applause), and
   // musical-note glyphs in caption text. Strip them so TTS never speaks them.
-  const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^\]]*\]|\([^)]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^)]*\)/gi;
+  const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^\]]*\]|\([^)]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^)]*\)/gi;
   function cleanCaptionText(text) {
     return collapseWhitespace(
       (text || '')
@@ -481,6 +481,11 @@
   }
 
   function processCaptions(captions) {
+    // When a recorded cue timeline exists for this video, IT drives the dub
+    // (exact scheduling); DOM caption observations would only double-count.
+    if (controller && typeof controller.timelineOwnsCaptions === 'function' && controller.timelineOwnsCaptions()) {
+      return;
+    }
     const now = Date.now();
     const source = captions[0].source;
 
@@ -665,10 +670,12 @@
   // Cleanup on page unload/refresh to clear timers and prevent leaks
   window.addEventListener('pagehide', () => {
     resetCaptionState(false);
+    try { controller.persistTimeline?.(); } catch (_) {}
     console.log('[AakashVani] pagehide — caption state reset');
   });
   window.addEventListener('beforeunload', () => {
     resetCaptionState(false);
+    try { controller.persistTimeline?.(); } catch (_) {}
   });
 
   console.log('[AakashVani] caption observer active (stable timers, delta dispatch, DOM fallback)');

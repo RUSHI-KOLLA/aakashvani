@@ -277,9 +277,12 @@ section('5. Scheduler: ordering, unique IDs, monotonic sequence, no double-play'
     'segments stored in chronological targetStart order');
 
   // The earliest targetStart segment is the one the scheduler will play first.
-  video.currentTime = 10.3;
+  // targetStart for seg-a is max(readyTime=10.5, captionTime=9.7) = 10.5; the
+  // tick gate is targetStart itself (AUDIO_LEAD is already inside targetStart,
+  // subtracting it again would play segments early after seeks).
+  video.currentTime = 10.6;
   sched.tick();
-  assertEq(sched.segments[0].state, 'playing', 'earliest targetStart segment plays first');
+  assertEq(sched.segments[0].state, 'playing', 'earliest targetStart segment plays first at/after its targetStart');
 
   // No segment is queued for playback twice: log contains at most one 'played' per id.
   const playCounts = {};

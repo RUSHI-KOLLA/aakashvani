@@ -94,6 +94,8 @@ async function _getTranslator(targetLang) {
   try {
     availability = await TranslatorAPI.availability({ sourceLanguage: 'en', targetLanguage: code });
   } catch (e) {
+    // Sticky: don't re-pay the failing probe on every caption segment.
+    _chromeUnavailableUntil = Date.now() + 5 * 60 * 1000;
     const msg = String(e.message || e);
     if (msg.includes('No available adapters') || msg.includes('unavailable')) {
       throw makeError(ERR_LOCAL_UNAVAILABLE, msg);
@@ -102,8 +104,13 @@ async function _getTranslator(targetLang) {
   }
   console.log(`[AakashVani:offscreen] availability (en→${code}): ${availability}`);
 
-  if (availability === 'unavailable' || availability === 'no') {
-    throw makeError(ERR_LOCAL_UNAVAILABLE, 'No available adapters');
+  // Only 'available' models are instant. 'downloadable'/'downloading' would
+  // trigger a multi-second (or endless) create() + download on the critical
+  // path of every caption; treat anything not ready as unavailable and fall
+  // back to the local model. Probe again after the cooldown expires.
+  if (availability !== 'available') {
+    _chromeUnavailableUntil = Date.now() + 5 * 60 * 1000;
+    throw makeError(ERR_LOCAL_UNAVAILABLE, `Chrome Translator en→${code} not ready (${availability})`);
   }
 
   let translator;
@@ -124,10 +131,9 @@ async function _getTranslator(targetLang) {
       throw makeError(ERR_LOCAL_INIT_FAILED, 'Translator API has no create() factory');
     }
   } catch (e) {
-    if (e.code === ERR_LOCAL_UNAVAILABLE) {
-      // Model still downloading — use the local fallback for the next 5 min.
-      _chromeUnavailableUntil = Date.now() + 5 * 60 * 1000;
-    }
+    // Sticky for all init failures: a broken/downloading Chrome model must not
+    // be re-probed on every caption segment.
+    _chromeUnavailableUntil = Date.now() + 5 * 60 * 1000;
     if (e.code) throw e;
     throw makeError(ERR_LOCAL_INIT_FAILED, `Translator initialization failed: ${e.message || e}`);
   }

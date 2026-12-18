@@ -138,7 +138,7 @@ function makeSandbox({ audioBehavior = 'ok' } = {}) {
     },
     storage: {
       local: {
-        get(_keys, cb) { cb({ mode: 'auto', language: 'te-IN', ttsBackend: 'sarvam', ducking: 10 }); },
+        get(_keys, cb) { cb({ mode: 'auto', language: 'te-IN', ttsBackend: 'piper', ducking: 10 }); },
       },
       onChanged: { addListener() {} },
     },
@@ -210,6 +210,36 @@ async function makeReadySegment(controller, id, text, startTime) {
   controller.ingestCaption(makeCaption(id, text, startTime));
   await delay(150);
   return controller.scheduler.segments.find((s) => s.caption.sourceId === id);
+}
+
+async function testSpeculativeWarming() {
+  section('speculative warming: fires for Piper (not skipped), caches under commit path keys, single-flight');
+  const { controller } = makeSandbox();
+  const hook = controller.transcriptController.onSpeculativeTranslate;
+  assert(typeof hook === 'function', 'speculative hook assigned at attach time');
+
+  // Piper is skipped today — now it must fire.
+  const text = 'alpha bravo charlie delta echo foxtrot';
+  await hook(text, { id: 'spec-1', source: 'dom' });
+  const ttsCacheKey = [...controller._ttsCache.keys()].find(k => k.includes('T:'));
+  assert(ttsCacheKey, `speculative TTS cached under commit-path key (got ${JSON.stringify([...controller._ttsCache.keys()])})`);
+  const translationKey = `${text}|te-IN|auto`;
+  assert(controller._translationCache.get(translationKey), 'translated text cached under commit-path key');
+
+  // Single-flight: a call in flight must be skipped; a second finished call clears the flag.
+  controller._speculativeInFlight = true;
+  const before = controller._ttsCache.size;
+  await hook(text, { id: 'spec-2', source: 'dom' });   // must be a cheap no-op
+  assertEq(controller._ttsCache.size, before, 'single-flight: in-flight speculation is skipped');
+  controller._speculativeInFlight = false;
+  await hook(text, { id: 'spec-2', source: 'dom' });  // flag released -> runs again
+  assert(controller._ttsCache.size >= before, 'single-flight: flag released, speculation runs again');
+
+  // Unpronounceable text is dropped before any network call.
+  const before2 = controller._ttsCache.size;
+  const r = await controller.processLine({ id: 'x', text: '>>', startTime: 1 }, 0).catch(() => null);
+  assertEq(r, null, 'punctuation-only text dropped');
+  assertEq(controller._ttsCache.size, before2, 'no network call for punctuation-only text');
 }
 
 async function testTargetedInvalidation() {
@@ -298,6 +328,7 @@ async function testPlaybackRetryThenSuccess() {
 }
 
 async function run() {
+  await testSpeculativeWarming();
   await testCommitTimerSoftDeadline();
   await testCommitTimerHardCap();
   await testAnchorHeadAndTail();

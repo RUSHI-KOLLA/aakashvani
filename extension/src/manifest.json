@@ -24,6 +24,7 @@
         "popup/jitter_buffer.js",
         "popup/audio_playout.js",
         "popup/metrics_collector.js",
+        "popup/cue_timeline.js",
         "popup/sync_controller.js",
         "popup/content.js"
       ],
