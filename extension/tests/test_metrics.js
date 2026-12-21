@@ -113,7 +113,7 @@ async function testRecoveryLatencyMedianP90() {
 }
 
 async function testContentPreservationRatio() {
-  section('contentPreservationRatio = wordsHeard / wordsRequested');
+  section('completedTextRatio measures submitted text only');
   const { MetricsCollector } = createMetricsEnv();
   const collector = new MetricsCollector();
 
@@ -121,20 +121,20 @@ async function testContentPreservationRatio() {
   collector.recordWordsHeard(90);
 
   const report = collector.getReport();
-  assertClose(report.contentPreservationRatio, 0.9, 0.001, '90/100 = 0.9');
+  assertClose(report.completedTextRatio, 0.9, 0.001, '90/100 = 0.9');
 
   // Test edge case: zero requested
   const collector2 = new MetricsCollector();
   collector2.recordWordsHeard(50); // no words requested
   const report2 = collector2.getReport();
-  assertEq(report2.contentPreservationRatio, 1, 'no words requested should give ratio 1 (no loss)');
+  assertEq(report2.completedTextRatio, null, 'no observations give unknown coverage');
 
   // Test drops count as cost (wordsHeard < wordsRequested)
   const collector3 = new MetricsCollector();
   collector3.recordWordsRequested(200);
   collector3.recordWordsHeard(150);
   const report3 = collector3.getReport();
-  assertClose(report3.contentPreservationRatio, 0.75, 0.001, '150/200 = 0.75');
+  assertClose(report3.completedTextRatio, 0.75, 0.001, '150/200 = 0.75');
 }
 
 async function testCacheServiceRatio() {

@@ -30,6 +30,9 @@ class TTSRequest(BaseModel):
     model_config = {"extra": "ignore"}
     text: str = Field(min_length=1, max_length=5000)
     target_lang: str = "te-IN"
+    voice_id: str | None = Field(None, max_length=40)
+    alternate: bool = False
+    target_seconds: float | None = Field(None, gt=0, le=120)
 
 
 class PrepareRequest(BaseModel):
@@ -60,7 +63,17 @@ async def synthesize_speech(req: TTSRequest):
             },
         )
     try:
-        wav_bytes, duration = await piper_tts.synthesize(req.text, lang)
+        if req.voice_id:
+            from app.services import podcast_models
+            if podcast_models.voices().get(lang) != req.voice_id:
+                raise HTTPException(status_code=422, detail="Unsupported or missing voice")
+            wav_bytes, duration = await piper_tts.synthesize(req.text, lang, False, req.target_seconds, req.voice_id)
+        elif req.alternate or req.target_seconds:
+            wav_bytes, duration = await piper_tts.synthesize(req.text, lang, req.alternate, req.target_seconds)
+        else:
+            wav_bytes, duration = await piper_tts.synthesize(req.text, lang)
+    except HTTPException:
+        raise
     except RuntimeError as exc:
         msg = str(exc)
         if msg.startswith("__PIPER_MODEL_MISSING__"):
@@ -86,7 +99,7 @@ async def synthesize_speech(req: TTSRequest):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         tb = traceback.format_exc()
-        logger.error("Piper synthesis failed [%s] text=%r\n%s", lang, req.text[:120], tb)
+        logger.error("Piper synthesis failed [%s]\n%s", lang, tb)
         raise HTTPException(
             status_code=503,
             detail={
@@ -99,6 +112,7 @@ async def synthesize_speech(req: TTSRequest):
         "status": "success",
         "mode": "piper",
         "language_code": lang,
+        "voice_id": req.voice_id or "default",
         "duration_seconds": round(duration, 3),
         "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
     }

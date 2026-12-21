@@ -159,10 +159,10 @@ async function testSyncControllerPassesKeyAndLanguage() {
   const tts = env.messages.find(m => m.type === 'TTS_ONLY');
   assert(!!translate, 'TRANSLATE message sent');
   assert(!!tts, 'TTS_ONLY message sent');
-  assertEq(translate && translate.apiKey, 'test-key', 'TRANSLATE carries apiKey');
+  assertEq(translate && translate.apiKey, undefined, 'TRANSLATE omits apiKey');
   assertEq(translate && translate.language, 'kn-IN', 'TRANSLATE carries kn-IN');
   assertEq(translate && translate.mode, 'cloud', 'TRANSLATE carries cloud mode');
-  assertEq(tts && tts.apiKey, 'test-key', 'TTS_ONLY carries apiKey');
+  assertEq(tts && tts.apiKey, undefined, 'TTS_ONLY omits apiKey');
   assertEq(tts && tts.language, 'kn-IN', 'TTS_ONLY carries kn-IN');
   assertEq(tts && tts.backend, 'sarvam', 'TTS_ONLY carries sarvam backend');
 }

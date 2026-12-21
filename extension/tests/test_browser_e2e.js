@@ -8,7 +8,7 @@ const path = require('path');
 
 const EXTENSION_PATH = path.resolve(__dirname, '../src');
 const FIXTURES_URL = 'http://localhost:8080';
-const BACKEND_URL = 'http://127.0.0.1:8000';
+const BACKEND_URL = 'http://127.0.0.1:' + (Number(process.env.AV_TEST_PORT) || 8000);
 
 // Start fixture server (listens on :8080 on require).
 const server = require('./e2e/fixtures/server.js');
@@ -44,6 +44,7 @@ async function configureExtension(context, extensionId) {
   await page.goto(`chrome-extension://${extensionId}/popup/popup.html`);
   await page.waitForLoadState('domcontentloaded');
 
+  await page.evaluate(engineUrl => chrome.storage.local.set({engineUrl}), BACKEND_URL);
   await page.selectOption('#mode', 'auto');
   await page.selectOption('#language', 'te-IN');
   await page.selectOption('#tts-engine', 'piper');

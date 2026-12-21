@@ -18,14 +18,19 @@ TTS backends:
 
 Run: uvicorn app.main:app --host 127.0.0.1 --port 8000  (from ./venv)
 """
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv()  # reads backend/.env when run outside containers
+# Leave CPU time to Chromium while the speech models are between requests.
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
 
 from app.routers import translate, piper, indic_tts, tts, asr, telemetry  # noqa: E402  (after dotenv)
 
@@ -50,7 +55,8 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
 
-    threading.Thread(target=_warm_local_translate, daemon=True).start()
+    if os.getenv("PRELOAD_TRANSLATION") == "1":
+        threading.Thread(target=_warm_local_translate, daemon=True).start()
 
     yield
     piper_tts.shutdown()
@@ -58,21 +64,41 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AakashVani Local Engine", version="3.0", lifespan=lifespan)
 
-# Chrome extensions send Origin: chrome-extension://<id>; MV3 fetches from the
-# popup/content script need permissive CORS since the origin is opaque.
-# Content scripts run inside the YouTube page, so their fetches carry the
-# YouTube origin and must be allowed explicitly (host_permissions do not
-# bypass CORS for content-script fetches).
+# Inference requests originate in the extension worker or offscreen page.
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=(
         r"^chrome-extension://.*$"
         r"|^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
-        r"|^https://([a-z0-9-]+\.)*youtube\.com$"
+
     ),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Bound concurrent inference and prevent websites from using the local engine.
+
+_slots = asyncio.Semaphore(4)
+
+@app.middleware("http")
+async def local_requests(request, call_next):
+    origin = request.headers.get("origin", "")
+    if request.method == "POST":
+        if origin and not origin.startswith("chrome-extension://") and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"detail": "Untrusted origin"}, status_code=403)
+        length = request.headers.get("content-length", "")
+        if not length.isdigit():
+            return JSONResponse({"detail": "Content length required"}, status_code=411)
+        if int(length) > 1_700_000:
+            if request.url.path == "/api/v1/asr":
+                return JSONResponse({"detail": {"code": "audio_too_large", "message": "Request too large"}}, status_code=422)
+            return JSONResponse({"detail": "Request too large"}, status_code=413)
+        if _slots.locked():
+            return JSONResponse({"detail": "Engine busy"}, status_code=429)
+        async with _slots:
+            return await call_next(request)
+    return await call_next(request)
+
 
 app.include_router(translate.router)
 app.include_router(piper.router)
@@ -113,11 +139,11 @@ def _asr_fields() -> dict:
 
 @app.get("/api/v1/health", tags=["Health"])
 async def health():
-    from app.services import piper_tts, indic_tiny_tts_service, local_translate_service
+    from app.services import piper_tts, indic_tiny_tts_service, local_translate_service, piper_models, podcast_models
 
-    has_sarvam = bool(os.getenv("SARVAM_API_KEY") or os.getenv("HF_TOKEN"))
+    has_sarvam = bool(os.getenv("SARVAM_API_KEY"))
     # structured health: healthy if at least one local TTS backend is available
-    local_ready = piper_tts.is_loaded() or indic_tiny_tts_service.is_available()
+    local_ready = bool(piper_models_available()) or piper_tts.is_loaded() or indic_tiny_tts_service.is_available()
     health_status = "healthy" if local_ready else "unavailable"
 
     return {
@@ -130,6 +156,9 @@ async def health():
         "piper_tts_backend": piper_tts.backend_name(),
         "piper_tts_current_lang": piper_tts.current_language(),
         "piper_tts_loading": piper_tts.is_loading(),
+        "speaker_available": podcast_models.ready("av-resnet.onnx"),
+        "second_voices": podcast_models.voices(),
+        "piper_languages": sorted(piper_models.PIPER_VOICES),
         "piper_voices_available": piper_models_available(),
         "indic_tts_available": indic_tiny_tts_service.is_available(),
         "indic_tts_languages": indic_tiny_tts_service.supported_languages(),

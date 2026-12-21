@@ -23,13 +23,8 @@ const SRC = path.join(__dirname, '..', 'src', 'popup');
 async function run() {
   section('1. API key persistence via chrome.storage.local');
 
-  // 1a: Default apiKey is empty string
-  {
-    const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
-    assert(sc.includes("'apiKey'"), "sync_controller reads apiKey from chrome.storage.local");
-    assert(sc.includes("this.settings.apiKey = ch.apiKey.newValue"), "sync_controller updates apiKey on storage change");
-  }
-
+  const content = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
+  assert(!content.includes("apiKey"), "content controller never requests API credentials");
   // 1b: popup.js saves apiKey to storage
   {
     const pj = fs.readFileSync(path.join(SRC, 'popup.js'), 'utf8');
@@ -39,22 +34,13 @@ async function run() {
     assert(pj.includes("mode === 'cloud'"), "popup warns when cloud mode has no API key");
   }
 
-  section('2. Latest saved key is used after changing');
-
-  {
-    const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
-    // When apiKey changes in storage, onChanged updates this.settings.apiKey
-    assert(sc.includes("if (ch.apiKey)"), "sync_controller handles apiKey storage changes");
-    assert(sc.includes("this.settings.apiKey = ch.apiKey.newValue"), "sync_controller applies new apiKey value");
-  }
-
   section('3. Clearing the key prevents it from being sent');
 
   {
     const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
-    // apiKey = msg.apiKey || settings.apiKey || '' — empty string when no key
-    assert(sw.includes("const apiKey = msg.apiKey || settings.apiKey || ''"), "service_worker derives apiKey with empty-string fallback");
-    assert(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey)"), "service_worker passes resolved apiKey");
+    // apiKey = settings.apiKey || '' — empty string when no key
+    assert(sw.includes("const apiKey = settings.apiKey || ''"), "service_worker derives apiKey with empty-string fallback");
+    assert(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey, msg.alternate, msg.seconds)"), "service_worker passes resolved apiKey");
   }
 
   section('4. Sarvam TTS receives the key through every message/request layer');
@@ -63,7 +49,7 @@ async function run() {
     const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
     // Layer 1: sync_controller → service_worker (TTS_ONLY message includes apiKey)
     const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
-    assert(sc.includes("apiKey: settings.apiKey || ''"), "sync_controller includes apiKey in TTS_ONLY message");
+    assert(!sc.includes("apiKey: settings.apiKey || ''"), "sync_controller omits apiKey in TTS_ONLY message");
 
     // Layer 2: service_worker → backend (sarvam_api_key in request body)
     assert(sw.includes("body.sarvam_api_key = apiKey"), "service_worker adds sarvam_api_key to request body for Sarvam backend");
@@ -115,7 +101,7 @@ async function run() {
     assert(sc.includes("_createAudio(base64)"), "sync_controller decodes base64 audio via _createAudio");
     assert(sc.includes("new Blob([bytes], { type: 'audio/wav' })"), "sync_controller creates WAV blob for playback");
     assert(sc.includes("new Audio(url)"), "sync_controller creates Audio element for playback");
-    assert(sc.includes("seg.audio.play()"), "sync_controller plays audio via Audio.play()");
+    assert(sc.includes("audio.play().then("), "sync_controller plays audio via Audio.play()");
   }
 
   section('9. Backend uses per-request key even without SARVAM_API_KEY env var');

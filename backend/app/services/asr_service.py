@@ -4,7 +4,7 @@ Deliberately optional:
   - ``faster-whisper`` is NOT part of the default ``requirements.txt``.
     Install with ``pip install -r requirements-asr.txt``.
   - Model weights are downloaded from Hugging Face on the FIRST transcription
-    request only — never at server startup, never unloaded automatically,
+    request only — never at server startup, released after inactivity,
     never without an explicit gateway request from the extension user.
 
 ASR backends supported: faster-whisper (CTranslate2/Vosk-style encoder-decoder).
@@ -21,6 +21,8 @@ import threading
 import time
 
 import numpy as np
+
+from .speech_features import describe
 
 logger = logging.getLogger("aakashvani.asr")
 
@@ -75,7 +77,11 @@ def decode_wav(wav_bytes: bytes) -> tuple[np.ndarray, int]:
     if not _SOUNDFILE_OK:
         raise ASRError("soundfile not importable — cannot decode audio")
     try:
-        data, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32", always_2d=True)
+        with sf.SoundFile(io.BytesIO(wav_bytes)) as source:
+            sr = source.samplerate
+            if not 8000 <= sr <= 96000 or source.channels > 2 or source.frames > sr * 12:
+                raise ValueError("expected at most 12 seconds, mono/stereo at 8–96 kHz")
+            data = source.read(frames=sr * 12, dtype="float32", always_2d=True)
     except Exception as exc:  # soundfile raises RuntimeError/LibsndfileError
         raise ValueError(f"unsupported audio payload: {exc}") from exc
     mono = data.mean(axis=1)
@@ -111,6 +117,9 @@ class ASRService:
         self._device = os.getenv("ASR_DEVICE", "cpu")  # 'cpu' | 'cuda'
         self._compute_type = os.getenv("ASR_COMPUTE_TYPE", "")
         self._lock = threading.Lock()
+        self._inference = threading.Lock()
+        self._idle_seconds = int(os.getenv("ASR_IDLE_SECONDS", "120"))
+        self._idle_timer = None
         self._init_error: str | None = None
         self._initialized_at: float | None = None
         self._fell_back_to_cpu = False
@@ -133,6 +142,7 @@ class ASRService:
             "model_size_or_path": self._model_name,
             "device": self._device,
             "compute_type": compute,
+            "cpu_threads": max(1, int(os.getenv("ASR_CPU_THREADS","2"))),
         }
 
     def _ensure_model(self):
@@ -175,6 +185,29 @@ class ASRService:
 
     def transcribe(self, wav_bytes: bytes, language: str | None = None) -> dict:
         """Transcribe WAV bytes. Runs synchronously — call via ``to_thread``."""
+        # Serialize CPU inference across tabs. Never evict during a decode.
+        with self._inference:
+            if self._idle_timer:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            try:
+                return self._decode(wav_bytes, language)
+            finally:
+                if self._model is not None and self._idle_seconds > 0:
+                    timer = threading.Timer(self._idle_seconds, self._release_idle)
+                    timer.daemon = True
+                    self._idle_timer = timer
+                    timer.start()
+
+    def _release_idle(self):
+        with self._inference:
+            if self._idle_timer is threading.current_thread():
+                with self._lock:
+                    self._model = None
+                    self._initialized_at = None
+                    self._idle_timer = None
+
+    def _decode(self, wav_bytes, language):
         audio, sr = decode_wav(wav_bytes)
         if audio.size == 0:
             raise ValueError("decoded audio is empty")
@@ -203,12 +236,19 @@ class ASRService:
             language=whisper_lang,
             beam_size=1,  # low latency: greedy decoding
             vad_filter=True,
+            word_timestamps=True,
         )
         text_parts: list[str] = []
         seg_meta: list[dict] = []
         for seg in segments:
             text_parts.append(seg.text.strip())
-            seg_meta.append({"start": seg.start, "end": seg.end, "text": seg.text.strip()})
+            words = [{"start": w.start, "end": w.end, "text": w.word}
+                     for w in (getattr(seg, "words", None) or [])]
+            start = words[0]["start"] if words else seg.start
+            end = words[-1]["end"] if words else seg.end
+            clip = audio[int(start * TARGET_SAMPLE_RATE):int(end * TARGET_SAMPLE_RATE)]
+            seg_meta.append({"start": start, "end": end, "text": seg.text.strip(),
+                             "words": words, **describe(clip)})
         text = " ".join(t for t in text_parts if t).strip()
 
         return {

@@ -74,7 +74,8 @@ class MetricsCollector {
     return {
       slotError: { median: p(this._slotErrors, 50), p90: p(this._slotErrors, 90) },
       recoveryLatency: { median: p(this._recoveryLatencies, 50), p90: p(this._recoveryLatencies, 90) },
-      contentPreservationRatio: this._wordsRequested ? this._wordsHeard / this._wordsRequested : 1,
+      contentPreservationRatio: null, // Requires an independent reference transcript.
+      completedTextRatio: this._wordsRequested ? this._wordsHeard / this._wordsRequested : null,
       cacheServiceRatio: (this._cacheHits + this._cacheMisses) ? this._cacheHits / (this._cacheHits + this._cacheMisses) : 1,
       contaminationCount: this._contaminationCount,
       sessionDurationMs: Date.now() - this._sessionStart,

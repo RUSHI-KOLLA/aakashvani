@@ -1,21 +1,4 @@
-// ASR fallback tests — runtime sandbox on the REAL service_worker.js,
-// sync_controller.js, and offscreen.js (not source-string checks).
-//
-// Covers:
-//   - SW: ASR_ENABLE without tabCapture → asr_tabcapture_unavailable
-//   - SW: ASR_ENABLE with getMediaStreamId failure → asr_permission_denied
-//   - SW: ASR_CHUNK → POST /api/v1/asr → ASR_RESULT broadcast
-//   - SW: ASR_CHUNK backend failure → ASR_ERROR broadcast
-//   - SW: ASR_DISABLE → OFFSCREEN_ASR_STOP forwarded
-//   - sync_controller: ingestAsr → transcript pipeline → segments;
-//     duplicate suppression when captions committed the same words
-//   - sync_controller: asrFallback off → no ASR_ENABLE request
-//   - sync_controller: opt-in + stale captions → ASR_ENABLE request
-//   - sync_controller: activation failure backoff (no request spam)
-//   - sync_controller: terminal errors (permission) stop auto-retry
-//   - sync_controller: ASR dedup vs committed captions (no double speech)
-//   - offscreen: float→PCM16 conversion, RMS silence gate, WAV container
-
+// Local video-only capture, direct replies and caption fallback lifecycle.
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
@@ -38,7 +21,7 @@ const SRC = path.join(__dirname, '..', 'src');
 const SYNC_SRC = fs.readFileSync(path.join(SRC, 'popup/sync_controller.js'), 'utf8');
 const TC_SRC = fs.readFileSync(path.join(SRC, 'popup/transcript_controller.js'), 'utf8');
 const SW_SRC = fs.readFileSync(path.join(SRC, 'popup/service_worker.js'), 'utf8');
-const OFF_SRC = fs.readFileSync(path.join(SRC, 'offscreen.js'), 'utf8');
+const OFF_SRC = fs.readFileSync(path.join(SRC, 'popup/live_speech.js'), 'utf8');
 const PERSISTENT_CACHE_SRC = fs.readFileSync(path.join(SRC, 'popup/persistent_cache.js'), 'utf8');
 
 // ---------------------------------------------------------------
@@ -71,7 +54,7 @@ function makeSWSandbox(opts = {}) {
     storage: {
       local: {
         get(keys, cb) {
-          const out = { ...(opts.settings || { language: 'hi-IN' }) };
+          const out = { ...(opts.settings || { language: 'hi-IN', asrFallback: true }) };
           if (typeof cb === 'function') { cb(out); return; }
           return Promise.resolve(out);   // MV3 promise style (getEngineUrl)
         },
@@ -93,7 +76,7 @@ function makeSWSandbox(opts = {}) {
     chrome,
     setTimeout, clearTimeout, setInterval, clearInterval,
     Date, Math, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, RegExp, Error,
-    URL: { createObjectURL: () => 'blob:url', revokeObjectURL: () => {} },
+    URL,
     fetch: async (url, init) => {
       fetches.push({ url, init });
       return opts.fetchResponse || {
@@ -159,7 +142,7 @@ function makeSyncSandbox(settings = {}) {
     setTimeout, clearTimeout, setInterval, clearInterval,
     Date, Math, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, RegExp, Error,
     Uint8Array,
-    URL: { createObjectURL: () => 'blob:url', revokeObjectURL: () => {} },
+    URL,
     Blob: class Blob { constructor(parts) { this.parts = parts; } },
     atob: (v) => Buffer.from(v, 'base64').toString('binary'),
     indexedDB: {
@@ -202,6 +185,10 @@ function makeSyncSandbox(settings = {}) {
   vm.runInContext(TC_SRC, sandbox, { filename: 'transcript_controller.js' });
   vm.runInContext(SYNC_SRC, sandbox, { filename: 'sync_controller.js' });
 
+  sandbox.LiveSpeech = class {
+    start() { return chrome.runtime.sendMessage({type:'ASR_ENABLE'}); }
+    stop() { chrome.runtime.sendMessage({type:'ASR_DISABLE'}); }
+  };
   const controller = sandbox.window.__aakashvani;
   return { controller, sandbox, runtimeSends, listeners: runtimeListeners, setAsrResponse: (fn) => { dispatch = fn; } };
 }
@@ -212,104 +199,34 @@ function makeVideo(time) {
 
 async function run() {
   // ================================================================
-  section('SW: ASR_ENABLE without tabCapture API');
+  section('SW: opt-in, direct responses and source language');
   {
-    const sw = makeSWSandbox({ tabCapture: undefined, activeTab: 42 });
-    const resp = await sw.call({ type: 'ASR_ENABLE' });
-    assertEq(resp && resp.error && resp.error.code, 'asr_tabcapture_unavailable',
-      'missing chrome.tabCapture → asr_tabcapture_unavailable');
-    assertEq(resp && resp.ok, false, 'response not ok');
-  }
-
-  // ================================================================
-  section('SW: ASR_ENABLE with tabCapture but getMediaStreamId failure');
-  {
-    const sw = makeSWSandbox({
-      tabCapture: {
-        getMediaStreamId(optsArg, cb) {
-          // Chrome sets runtime.lastError before invoking the callback on denial
-          sw.chrome.runtime.lastError = { message: 'Extension has not been invoked for the user gesture' };
-          cb(null);
-          sw.chrome.runtime.lastError = undefined;
-        },
-      },
-      activeTab: 42,
-      offscreenResponse: { ok: true },
-    });
-    const resp = await sw.call({ type: 'ASR_ENABLE' });
-    assertEq(resp && resp.error && resp.error.code, 'asr_permission_denied',
-      'getMediaStreamId denial → asr_permission_denied');
-  }
-
-  // ================================================================
-  section('SW: ASR_ENABLE happy path → OFFSCREEN_ASR_START with streamId');
-  {
-    const sw = makeSWSandbox({
-      tabCapture: {
-        getMediaStreamId(optsArg, cb) { cb('stream-id-1'); },
-      },
-      activeTab: 42,
-      offscreenResponse: { ok: true },
-    });
-    // clear lastError handling
-    sw.chrome.runtime.lastError = undefined;
-    const resp = await sw.call({ type: 'ASR_ENABLE' });
-    assertEq(resp && resp.ok, true, 'start response ok');
-    const started = sw.sentRuntime.find((m) => m.type === 'OFFSCREEN_ASR_START');
-    assert(!!started, 'OFFSCREEN_ASR_START sent to offscreen');
-    assertEq(started && started.streamId, 'stream-id-1', 'streamId forwarded');
-    assertEq(started && started.language, 'hi-IN', 'language forwarded');
-  }
-
-  // ================================================================
-  section('SW: ASR_CHUNK → POST /api/v1/asr → broadcast ASR_RESULT');
-  {
-    const sw = makeSWSandbox({});
-    const resp = await sw.call({
-      type: 'ASR_CHUNK', seq: 3, language: 'hi-IN',
-      audio: 'cmlmZg==',
-    });
-    assertEq(resp && resp.ok, true, 'chunk accepted');
-    await new Promise((r) => setTimeout(r, 10)); // chunk handling is fire-and-forget
-    assert(sw.fetches.length >= 1, `one fetch (got ${sw.fetches.length})`);
-    assertEq(sw.fetches[0] && sw.fetches[0].url, 'http://127.0.0.1:8000/api/v1/asr', 'POSTs to /api/v1/asr');
+    const request = {type: 'ASR_CHUNK', audio: 'cmlmZg=='};
+    const disabled = makeSWSandbox({settings: {asrFallback:false}});
+    assertEq((await disabled.call(request)).ok, false, 'opt-in required');
+    assertEq(disabled.fetches.length, 0, 'no audio sent when disabled');
+    const sw = makeSWSandbox();
+    const result = await sw.call(request);
+    assertEq(result.text, 'asr transcript text', 'direct reply to source');
+    assertEq(sw.sentRuntime.length, 0, 'no cross-tab broadcast');
+    assertEq(sw.fetches[0].url, 'http://127.0.0.1:8000/api/v1/asr', 'local endpoint');
     const body = JSON.parse(sw.fetches[0].init.body);
-    assertEq(body.audio, 'cmlmZg==', 'audio payload forwarded');
-    assertEq(body.language, 'hi-IN', 'language forwarded');
-    const result = sw.sentRuntime.find((m) => m.type === 'ASR_RESULT');
-    assert(!!result, 'ASR_RESULT broadcast');
-    assertEq(result && result.text, 'asr transcript text', 'transcript broadcast');
-    assertEq(result && result.seq, 3, 'seq forwarded');
+    assertEq(body.language, null, 'target language never used as ASR hint');
+    assertEq(body.audio, request.audio, 'WAV payload forwarded');
+    const failing = makeSWSandbox({fetchResponse:{ok:false,status:503,
+      json:async()=>({detail:{code:'asr_dependency_missing'}})}});
+    assertEq((await failing.call(request)).code, 'asr_dependency_missing', 'error returned directly');
   }
 
-  // ================================================================
-  section('SW: ASR_CHUNK backend failure → ASR_ERROR broadcast');
-  {
-    const sw = makeSWSandbox({
-      fetchResponse: { ok: false, status: 503, json: async () => ({ detail: { code: 'asr_dependency_missing', message: 'install requirements-asr.txt' } }) },
-    });
-    await sw.call({ type: 'ASR_CHUNK', seq: 1, audio: 'cmlmZg==' });
-    await new Promise((r) => setTimeout(r, 10));
-    const err = sw.sentRuntime.find((m) => m.type === 'ASR_ERROR');
-    assert(!!err, 'ASR_ERROR broadcast on 503');
-    assertEq(err && err.code, 'asr_dependency_missing', 'error code surfaced');
-  }
-
-  // ================================================================
-  section('SW: ASR_DISABLE → OFFSCREEN_ASR_STOP forwarded');
-  {
-    const sw = makeSWSandbox({});
-    const resp = await sw.call({ type: 'ASR_DISABLE' });
-    assertEq(resp && resp.ok, true, 'disable ok');
-    assert(sw.offscreenMsgs.includes('OFFSCREEN_ASR_STOP'), 'OFFSCREEN_ASR_STOP forwarded');
-  }
-
-  // ================================================================
   section('sync_controller: ingestAsr flows into transcript pipeline');
   {
     const env = makeSyncSandbox({ asrFallback: true });
     env.controller.video = makeVideo(42.5);
-    const result = env.controller.ingestAsr('hello world from audio', { provider: 'faster-whisper' });
+    env.controller.enqueue = () => {};
+    const result = env.controller.ingestAsr('hello world from audio', {start: 35, rate: 1.5,
+      segments: [{start: 0.2, end: 1.2, text: 'hello world from audio'}]});
+    assertEq(result?.[0].startTime, 35.3, 'capture clock scaled by video rate');
+    assertEq(result?.[0].endTime, 36.8, 'speech end preserved');
     // Segment creation requires stability; just verify ingestion recorded text
     const tc = env.controller.transcriptController;
     assert(tc, 'transcript controller attached');
@@ -400,7 +317,7 @@ async function run() {
   section('sync_controller: healthy captions deactivate ASR');
   {
     const env = makeSyncSandbox({ asrFallback: true });
-    env.controller._asrActive = true;
+    await env.controller._maybeActivateAsr("test");
     const tc = env.controller.transcriptController;
     tc.activateASR();
     await env.controller._onCaptionHealthChange({ staleSince: null, source: 'texttrack', lastUpdate: Date.now() });
@@ -411,7 +328,19 @@ async function run() {
   }
 
   // ================================================================
-  section('offscreen: PCM conversion + WAV container');
+  section('Pitch registers and emphasis');
+  {
+    const {controller} = makeSyncSandbox({twoVoices: true});
+    const describe = (pitch, level = -20) => controller._delivery({pitch_hz:pitch, level_db:level});
+    assertEq(describe(105).alternate, false, 'first voice');
+    assertEq(describe(210).alternate, true, 'distinct register');
+    assertEq(describe(110).alternate, false, 'return to first voice');
+    assertEq(describe(212, -5).emphasis, 1, 'energy correction capped');
+    controller.settings.twoVoices = false;
+    assertEq(describe(210).alternate, false, 'toggle suppresses alternate voice');
+  }
+
+  section('Video capture: PCM conversion + WAV container');
   {
     // Load offscreen helpers in a minimal sandbox (skip listener init — the
     // media path itself needs Chrome, the pure helpers do not).
@@ -434,6 +363,20 @@ async function run() {
       , sandbox, { filename: 'offscreen-helpers.js' });
 
     const av = sandbox.window.AV_ASR;
+    const v = {currentTime:10, playbackRate:1, readyState:4};
+    const results = [];
+    let complete;
+    sandbox.chrome.runtime.sendMessage = () => new Promise(resolve => {complete = resolve;});
+    const capture = new sandbox.window.LiveSpeech(v, t => results.push(t), () => {});
+    for (let i=0; i<14; i++) {
+      v.currentTime += 0.064;
+      capture.push(new Float32Array(1024).fill(i<10 ? 0.1 : 0));
+    }
+    assert(capture.busy, 'silence ends phrase before hard limit');
+    capture.reset();
+    complete({ok:true,text:'stale'});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assertEq(results.length, 0, 'seek discards late reply');
     assert(!!av, 'AV_ASR helpers exposed');
 
     // float → int16 conversion (0.5*0x7FFF = 16383.5 → 16383; standard asymmetric scale)

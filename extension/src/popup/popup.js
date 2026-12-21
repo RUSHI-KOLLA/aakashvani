@@ -32,7 +32,10 @@ const DEFAULTS = {
   apiKey: '',
   cloudFallback: false,
   asrFallback: false,
-  ducking: 10,
+  syncBuffer: 0,
+  twoVoices: false,
+  podcastSpeakers: false,
+  ducking: 1,
   engineUrl: 'http://127.0.0.1:8000',
   cacheWindow: 30,
   latePolicy: 'reschedule',
@@ -57,16 +60,55 @@ function showWarning(text) {
   els.warning.style.display = 'flex';
 }
 
+function isValidEngineUrl(v) {
+  try {
+    const u = new URL(v);
+    return ['localhost','127.0.0.1'].includes(u.hostname) && u.protocol === 'http:' &&
+      !u.username && !u.password && u.href === u.origin + '/';
+  } catch { return false; }
+}
+
+let health;
+function showVoice() {
+  const lang = els.language.value;
+  const local = els.ttsEngine.value === 'piper';
+  const installed = lang === 'kn-IN' ? health?.indic_tts_available :
+    health?.piper_voices_available?.includes(lang);
+  const downloadable = health?.piper_languages?.includes(lang);
+  els.language.querySelector('[value="ta-IN"]').disabled = local;
+  $('two-voices').disabled = $('podcast-speakers').checked;
+  const second = health?.second_voices?.[lang];
+  const first = {'te-IN':'Maya','hi-IN':'Pratham'}[lang];
+  $('speaker-status').textContent = !local || !first ? 'Requires Telugu or Hindi and local Piper.' :
+    !installed ? 'Install the primary Piper voice first.' :
+    health?.speaker_available && second ? 'Available voices · ' + first + ' and ' + second :
+    'Single voice only. See README for podcast model setup.';
+  els.cloudFallback.disabled = els.mode.value !== 'auto';
+  $('prepare').hidden = !local || installed || !downloadable || els.mode.value === 'off';
+  $('voice-status').textContent = !local ? 'Paid voice. Translated text goes to Sarvam.' :
+    lang === 'ta-IN' ? 'Tamil requires cloud speech. Choose another language for local use.' :
+    !health ? 'Voice availability unknown' : installed ? 'Local voice installed' :
+    downloadable ? 'Voice download required' : 'Local voice unavailable. Check model files.';
+}
+
 async function checkServer() {
+  health = null;
+  showVoice();
   setStatus('loading', 'Checking server...');
   showWarning('');
   const engine = els.engineUrl.value || DEFAULTS.engineUrl;
+  if (!isValidEngineUrl(engine)) {
+    setStatus('err', 'Use a local HTTP engine address');
+    return false;
+  }
   try {
-    const res = await fetch(`${engine}/api/v1/health`, { signal: AbortSignal.timeout(3000) });
+    const res = await fetch(`${new URL(engine).origin}/api/v1/health`, { redirect: 'error', signal: AbortSignal.timeout(3000) });
     if (res.ok) {
       setStatus('ok', 'Engine running');
       try {
         const data = await res.json();
+        health = data;
+        showVoice();
         if (data.asr_available) {
           els.asrStatusHint.textContent = `ASR available (model ${data.asr_model || 'base'}${data.asr_initialized ? ', loaded' : ''})`;
         } else {
@@ -99,7 +141,18 @@ async function checkVideo() {
     });
     const info = results && results[0] && results[0].result;
     if (info && info.found) {
-      setVideoStatus('found', info.paused ? 'Video found (paused)' : 'Video found — dubbing ready');
+      setVideoStatus('found', info.paused ? 'Video found (paused)' : 'Video playing');
+      const report = await chrome.tabs.sendMessage(tab.id, {type:'GET_METRICS_REPORT'}).catch(() => null);
+      const stats = report?.scheduler;
+      if (stats) {
+        const delay = stats.segmentsPlayed ? (stats.avgLatenessMs / 1000).toFixed(1) + ' s average delay' : 'Waiting for audio';
+        $('playback-stats').textContent = els.mode.value === 'off' ? 'Dubbing off' :
+          (report.videoBuffer ? 'Buffer ' + report.videoBuffer.status + ' (' +
+            report.videoBuffer.delaySeconds.toFixed(1) + ' s) · ' : '') +
+          (report.translationProvider ? 'Translation via ' + report.translationProvider + ' · ' : '') +
+          (report.speakerCount ? report.speakerCount + ' speaker profiles · ' : '') +
+          delay + ' · ' + report.droppedPhrases + ' dropped phrases · ' + stats.syncMisses + ' sync misses';
+      }
     } else {
       setVideoStatus('warning', 'No video on this tab (open a YouTube video)');
     }
@@ -123,6 +176,11 @@ async function loadSettings() {
   els.apiKey.value = settings.apiKey;
   els.cloudFallback.checked = settings.cloudFallback;
   els.asrFallback.checked = settings.asrFallback;
+  $('sync-buffer').value = String(settings.syncBuffer);
+  $('podcast-speakers').checked = !!settings.podcastSpeakers;
+  $('podcast-speakers').onchange = e => saveSetting('podcastSpeakers', e.target.checked);
+  $('two-voices').checked = settings.twoVoices;
+  $('two-voices').onchange = e => saveSetting('twoVoices', e.target.checked);
   els.ducking.value = settings.ducking;
   els.volVal.textContent = `${settings.ducking}%`;
   els.engineUrl.value = settings.engineUrl;
@@ -136,6 +194,7 @@ async function loadSettings() {
 }
 
 function saveSetting(key, value) {
+  showVoice();
   chrome.storage.local.set({ [key]: value });
   // clear circuit-breaker on key/mode change
   if (key === 'apiKey' || key === 'mode') chrome.storage.local.remove('authError');
@@ -162,7 +221,8 @@ function saveApiKeySoon() {
 }
 
 function bindEvents() {
-  els.mode.addEventListener('change', () => saveSetting('mode', els.mode.value));
+  $('sync-buffer').onchange = e => saveSetting('syncBuffer', Number(e.target.value));
+  els.mode.addEventListener('change', () => { saveSetting('mode', els.mode.value); checkVideo(); });
   els.language.addEventListener('change', () => saveSetting('language', els.language.value));
   els.ttsEngine.addEventListener('change', () => saveSetting('ttsBackend', els.ttsEngine.value));
   els.apiKey.addEventListener('input', saveApiKeySoon);
@@ -171,20 +231,7 @@ function bindEvents() {
   els.asrFallback.addEventListener('change', async () => {
     const enabled = els.asrFallback.checked;
     saveSetting('asrFallback', enabled);
-    // Popup interactions are user gestures — the required context for
-    // chrome.tabCapture. Start capture immediately when enabling; stop when disabling.
-    const resp = await chrome.runtime.sendMessage(
-      enabled ? { type: 'ASR_ENABLE' } : { type: 'ASR_DISABLE' },
-    );
-    if (!resp || !resp.ok) {
-      const err = resp && resp.error ? resp.error : { code: 'asr_unknown', message: 'ASR failed' };
-      showWarning(`ASR fallback error (${err.code}): ${err.message}`);
-    } else if (enabled) {
-      showWarning('');
-      els.asrStatusHint.textContent = 'ASR active — capture indicator visible in the tab';
-    } else {
-      els.asrStatusHint.textContent = 'Requires: ./venv/bin/pip install -r requirements-asr.txt';
-    }
+    showWarning('');
   });
   els.ducking.addEventListener('input', () => {
     els.volVal.textContent = `${els.ducking.value}%`;
@@ -197,13 +244,28 @@ function bindEvents() {
   els.latePolicy.addEventListener('change', () => saveSetting('latePolicy', els.latePolicy.value));
   els.maxCacheEntries.addEventListener('change', () => saveSetting('maxCacheEntries', Number(els.maxCacheEntries.value)));
   els.persistentCache.addEventListener('change', () => saveSetting('persistentCache', els.persistentCache.checked));
-  function isValidEngineUrl(v) {
-    try { const u = new URL(v); return u.protocol === 'http:' || u.protocol === 'https:'; } catch { return false; }
-  }
+  $('clear-history').onclick = async () => {
+    const store = chrome.storage.local;
+    try {
+      els.persistentCache.checked = false;
+      await store.set({persistentCache:false, clearReplayAt:Date.now()});
+      const keys = store.getKeys ? await store.getKeys() : Object.keys(await store.get(null));
+      await store.remove(keys.filter(k => k.startsWith('avReplay3:')));
+      $('clear-history').textContent = 'Extension replay history cleared';
+    } catch { showWarning('Could not clear history. Please retry.'); }
+  };
+  $('prepare').onclick = async () => {
+    $('prepare').disabled = true;
+    try {
+      const response = await chrome.runtime.sendMessage({type:'PREPARE_LANGUAGE', language:els.language.value, backend:'piper'});
+      if (!response?.ok) showWarning('Voice preparation failed. Check your engine and connection.');
+    } catch { showWarning('Voice preparation unavailable.'); }
+    finally { $('prepare').disabled = false; }
+  };
   els.engineUrl.addEventListener('change', () => {
     const v = els.engineUrl.value.trim();
     if (v && !isValidEngineUrl(v)) {
-      showWarning('Engine URL must be http(s)://host:port — e.g. http://127.0.0.1:8000');
+      showWarning('Use HTTP on localhost or 127.0.0.1 — e.g. http://127.0.0.1:8000');
       return;
     }
     saveSetting('engineUrl', v || DEFAULTS.engineUrl);
@@ -211,10 +273,12 @@ function bindEvents() {
   });
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === 'CHECKPOINT_PROGRESS') {
+      if (msg.lang !== els.language.value) return;
       if (msg.status === 'downloading') {
         setVideoStatus('warning', `Downloading ${msg.lang} voice... ${msg.progress ?? 0}%`);
       } else if (msg.status === 'ready') {
-        setVideoStatus('found', `${msg.lang} voice ready — dubbing enabled`);
+        checkServer();
+        checkVideo();
       } else if (msg.status === 'error') {
         setVideoStatus('missing', `Voice download failed: ${msg.error}`);
       }

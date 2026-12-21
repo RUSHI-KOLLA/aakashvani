@@ -13,7 +13,10 @@ Local layout after download (checkpoints/piper_voices/<code>/):
   {voice-stem}.onnx
   {voice-stem}.onnx.json
 """
+import hashlib
+import json
 import logging
+from functools import lru_cache
 import os
 import threading
 import urllib.request
@@ -23,7 +26,7 @@ logger = logging.getLogger("aakashvani.piper_models")
 
 BASE_URL = os.getenv(
     "PIPER_VOICES_BASE_URL",
-    "https://huggingface.co/rhasspy/piper-voices/resolve/main",
+    "https://huggingface.co/rhasspy/piper-voices/resolve/fec14c5593f04daee96577858146fbe02efa85b3",
 ).rstrip("/")
 
 MODELS_ROOT = Path(
@@ -48,6 +51,54 @@ PIPER_VOICES = {
 }
 
 MODEL_EXTENSIONS = (".onnx", ".onnx.json")
+
+# Pin the two locally tested voice pairs. Review before accepting new revisions.
+VOICE_HASHES = {
+    "hi_IN-pratham-medium.onnx": "169964b0871667f6793416d4b35e97357a68ba1ad01df8580c28048989ee7693",
+    "hi_IN-pratham-medium.onnx.json": "b68edd2cd7950dd436314013b7cd12e9699e5a3f6fe5af5af94294cf6aa7b9fd",
+    "te_IN-maya-medium.onnx": "c3518ad4e3ca8ea6059c1e002f3772068f634960f58b237a96ff629db1c6200e",
+    "te_IN-maya-medium.onnx.json": "c07074aadf0a33e230647611af9041e1fb6609b995d017ee95009586a491508f"
+}
+
+
+# The pinned upstream Maya revision differs from the earlier local pair.
+# Never combine weights and configuration from different releases.
+MAYA_REVISION = {
+    "te_IN-maya-medium.onnx": "002f00fa441e8c2d8b60d3489d33773696aff084afa6d2ceec450c6e3ab0b719",
+    "te_IN-maya-medium.onnx.json": "645ac8f3810429be4d179f7d1d1927411ef0c1cfd05cbdd959e14fac3256bd92",
+}
+
+
+@lru_cache(maxsize=32)
+def _digest(path, mtime_ns, size):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@lru_cache(maxsize=32)
+def _valid_file(path: Path, filename: str, lang: str, mtime_ns: int, size: int) -> bool:
+    # Include stat metadata in the cache key to avoid rehashing on every sentence.
+    if not size:
+        return False
+    expected = VOICE_HASHES.get(filename)
+    if expected and _digest(path, mtime_ns, size) not in (expected, MAYA_REVISION.get(filename)):
+        return False
+    if filename.endswith(".json"):
+        try:
+            family = json.loads(path.read_text())["language"]["family"]
+            return family == lang.split("-")[0]
+        except (KeyError, ValueError, TypeError):
+            return False
+    return True
+
+
+def _valid_voice_file(path: Path, filename: str, lang: str) -> bool:
+    try:
+        stat = path.stat()
+        return _valid_file(path, filename, lang, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return False
+
 
 _DEFAULT_STATE = {"status": "idle", "lang": None, "progress": 0.0, "downloaded": 0, "total": 0, "error": None, "file": ""}
 _states: dict[str, dict] = {}
@@ -133,7 +184,20 @@ def is_available(lang: str) -> bool:
     if info is None:
         return False
     d = model_dir(lang)
-    return all((d / f).exists() and (d / f).stat().st_size > 0 for f in (info["model_file"], info["config_file"]))
+    files = (info["model_file"], info["config_file"])
+    if not all(_valid_voice_file(d / f, f, lang) for f in files):
+        return False
+    if lang != 'te-IN':
+        return True
+    try:
+        revisions = set()
+        for filename in files:
+            path = d / filename
+            st = path.stat()
+            revisions.add(_digest(path, st.st_mtime_ns, st.st_size) == MAYA_REVISION[filename])
+        return len(revisions) == 1
+    except OSError:
+        return False
 
 
 def available_languages() -> list[str]:
@@ -190,7 +254,10 @@ def _download_file(repo_path: str, dest: Path, counters: dict, lang: str) -> Non
                     progress=counters["progress"],
                     file=counters["file"],
                 )
-    tmp.rename(dest)
+    if (size and tmp.stat().st_size != size) or not _valid_voice_file(tmp, dest.name, lang):
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"Voice file validation failed for {dest.name}")
+    tmp.replace(dest)
 
 
 def _prepare_sizes(lang: str) -> dict[str, int]:
@@ -236,13 +303,13 @@ def _download_and_extract(lang: str) -> None:
 
     for repo_path, dest in pairs:
         expected = sizes.get(repo_path, -1)
-        if dest.exists() and expected > 0 and dest.stat().st_size == expected:
+        if lang != 'te-IN' and expected > 0 and _valid_voice_file(dest, dest.name, lang) and dest.stat().st_size == expected:
             continue
         _download_file(repo_path, dest, counters, lang)
 
     missing = [str(d) for _p, d in pairs if not d.exists()]
-    if missing:
-        raise RuntimeError(f"download incomplete, missing files: {missing}")
+    if missing or not is_available(lang):
+        raise RuntimeError(f"Voice pair incomplete or incompatible: {lang}")
     _update_state(lang, status="ready", progress=100.0, error=None, file="")
     logger.info("piper voice ready for %s at %s", lang, model_dir(lang))
 

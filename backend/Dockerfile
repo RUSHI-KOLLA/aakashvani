@@ -16,8 +16,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential libsndfile1 ffmpeg curl espeak-ng espeak-ng-data \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+ARG WITH_ASR=0
+COPY requirements*.txt .
+RUN pip install -c requirements-constraints.txt -r requirements.txt && \
+    if [ "$WITH_ASR" = 1 ]; then pip install -c requirements-constraints.txt -r requirements-asr.txt; fi
 
 # App code
 COPY app/ ./app/

@@ -55,11 +55,11 @@ const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
 check(sc.includes("const backend = this.settings.ttsBackend || 'piper'"), "sync_controller computes backend = ttsBackend || 'piper'");
 check(sc.includes("this.settings.ttsBackend || 'piper'"), "sync_controller defaults backend to 'piper'");
 check(sc.includes("`${translated}|${lang}|${backend}`"), "sync_controller TTS cache key includes backend/provider");
-check(sc.includes("apiKey: settings.apiKey || ''"), "sync_controller forwards apiKey in TTS_ONLY message");
+check(!sc.includes("apiKey: settings.apiKey || ''"), "sync_controller omits apiKey in TTS_ONLY message");
 const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
-check(sw.includes("const apiKey = msg.apiKey || settings.apiKey || ''"), "service worker derives apiKey from message or storage");
-check(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey)"), "service worker passes resolved apiKey to synthesizeSpeech");
-check(sw.includes("async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '')"), "service worker synthesizeSpeech defaults backend='piper', apiKey=''");
+check(sw.includes("const apiKey = settings.apiKey || ''"), "service worker derives apiKey from storage");
+check(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey, msg.alternate, msg.seconds)"), "service worker passes resolved apiKey to synthesizeSpeech");
+check(sw.includes("async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '', alternate = false, seconds = null, voiceId = null)"), "service worker synthesizeSpeech defaults backend='piper', apiKey=''");
 check(sw.includes("body.sarvam_api_key = apiKey"), "service worker forwards sarvam_api_key in request body for Sarvam backend");
 check(sw.includes("tts.provider"), "service worker forwards provider metadata in TTS response");
 

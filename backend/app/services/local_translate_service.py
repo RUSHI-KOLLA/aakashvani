@@ -11,6 +11,7 @@ Model: zaidwhys/indictrans2-en-indic-dist-200M-ct2-int8 (MIT).
 from __future__ import annotations
 
 import logging
+import os
 import threading
 
 logger = logging.getLogger("aakashvani.local_translate")
@@ -53,9 +54,9 @@ def _load():
         if _translate is not None:
             return _translate
         try:
-            from bhashantar import translate as _t  # type: ignore
+            from bhashantar.engine import Translator
 
-            _translate = _t
+            _translate = Translator(threads=max(1, int(os.getenv("TRANSLATION_THREADS", "2")))).translate
             _load_error = None
             return _translate
         except Exception as exc:  # pragma: no cover - optional dependency

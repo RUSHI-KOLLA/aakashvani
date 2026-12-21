@@ -107,3 +107,19 @@ async def status():
     from app.services import asr_service
 
     return {"ok": True, "asr": asr_service.asr_service.status()}
+
+
+@router.post("/speaker")
+async def speaker_embedding(req: ASRRequest):
+    """No transcription or persistent speaker identity."""
+    from app.services import asr_service, speaker
+    if not req.audio or len(req.audio) > 200_000:
+        raise HTTPException(status_code=422, detail="Invalid speaker window")
+    try:
+        audio, sr = asr_service.decode_wav(asr_service.asr_service.decode_base64_wav(req.audio))
+        vector = await asyncio.to_thread(speaker.embed, asr_service.resample(audio, sr))
+        return {"ok": True, "embedding": vector}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid speaker window") from exc

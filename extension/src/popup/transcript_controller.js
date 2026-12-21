@@ -10,13 +10,14 @@
 //   - Caption health monitoring and ASR fallback coordination
 //
 // Architecture (all in extension process):
-//   content.js → TranscriptController → SyncController.enqueue() → TTS → TimelineScheduler → playback
+//   content.js → TranscriptController → UtteranceAssembler → SyncController.enqueue() → TTS → TimelineScheduler → playback
 //
 // The TranscriptController maintains:
 //   - committedPrefix: fully committed text ready for TTS
 //   - uncommitted:   text observed but not yet committed (stability window)
 //   - segments:      committed phrases awaiting translation/TTS/playback
 //   - lifecycle:     per-segment state machine with cancel/invalidate support
+//   - utteranceAssembler: joins fragments into complete utterances per speaker
 
 const CONFIG = {
   // Stability: how long a token must survive unchanged before commitment
@@ -251,12 +252,21 @@ class TranscriptController {
     // here, so the same speech is never synthesized twice.
     this._maxCommittedCueTime = null;
 
+    // Generation counter for seek/navigation invalidation
+    this.generation = 0;
+
     // Callbacks (set by SyncController)
     this.onSegmentReady = null;        // (segment) => Promise<void>  translate+TTS
     this.onHealthChange = null;        // (health) => void
     this.onError = null;               // (error) => void
     this.onSpeculativeTranslate = null; // (text, caption) => Promise<{audioBase64, durationSeconds}> — start translate+TTS early on growth
     this.onTimerCommit = null;         // (segments) => void — fired when the commit timer commits pending text
+    this.onUtteranceReady = null;       // (utterance) => void — fired when UtteranceAssembler commits an utterance
+
+    // UtteranceAssembler for timed fragment joining (Phase 1)
+    // Initialized lazily when UtteranceAssembler is available
+    this.utteranceAssembler = null;
+    this._utteranceAssemblerReady = false;
 
     // Stability timers only exist inside reconcile(); a caption that goes
     // quiet while pending would otherwise never commit. The commit timer
@@ -264,6 +274,9 @@ class TranscriptController {
     // HARD_CAP_STABILITY_MS (absolute) even if no further caption arrives.
     this._commitTimer = null;
     this._lastCaption = null;
+
+    // Try to initialize UtteranceAssembler
+    this._maybeInitUtteranceAssembler();
   }
 
   _clearCommitTimer() {
@@ -303,6 +316,22 @@ class TranscriptController {
     if (typeof this._commitTimer.unref === 'function') this._commitTimer.unref();
   }
 
+  // Initialize UtteranceAssembler when available
+  _maybeInitUtteranceAssembler() {
+    if (this._utteranceAssemblerReady) return;
+    if (typeof UtteranceAssembler !== 'undefined') {
+      this.utteranceAssembler = new UtteranceAssembler();
+      this.utteranceAssembler.onUtteranceReady = (utterance) => {
+        if (this.onUtteranceReady) {
+          try { this.onUtteranceReady(utterance); } catch (e) {
+            console.warn('[AakashVani] onUtteranceReady failed:', e);
+          }
+        }
+      };
+      this._utteranceAssemblerReady = true;
+    }
+  }
+
   // ---------------------------------------------------------------
   // A. Caption ingestion and validation
   // ---------------------------------------------------------------
@@ -313,7 +342,7 @@ class TranscriptController {
     const validation = validateCaption(rawCaption);
     if (!validation.ok) {
       this._counters.captionsRejected++;
-      this._log('debug', `caption rejected: ${validation.reason}`, { text: rawCaption.text, source });
+      this._log('debug', `caption rejected: ${validation.reason}`, { source });
       return null;
     }
 
@@ -333,6 +362,7 @@ class TranscriptController {
       untimed: source === 'dom' || startTime == null,
       capturedAt: Date.now(),
       observedAt: Date.now(),
+      delivery: rawCaption.delivery,
       videoIdentity: rawCaption.videoId || null,
     };
 
@@ -376,7 +406,10 @@ class TranscriptController {
     // Strip both forward matches (index-0 prefix) and sliding-window overlaps
     // (new head matches committed tail) so windowed re-shows of already
     // committed words never re-enter the pending region (Bug 11 fix).
-    const kw = Math.max(_wordPrefixLen(committedW, newWords), _recentRunAnchor(committedW, newWords));
+    // Independent final ASR windows do not carry rolling subtitle prefixes.
+    // The timestamp signature below still rejects a retry of the same window.
+    const kw = caption.source === 'asr' && caption.startTime > this._maxCommittedCueTime
+      ? 0 : Math.max(_wordPrefixLen(committedW, newWords), _recentRunAnchor(committedW, newWords));
     const residualWords = newWords.slice(kw);
     const residualText = residualWords.join(' ');
 
@@ -436,7 +469,7 @@ class TranscriptController {
       // Continue stability timer - do NOT reset uncommittedFirstSeen or observations
       // The timer continues from when the pending text first appeared.
       if (isTextTrack) this.uncommittedCueStart = startTime;
-      this._log('debug', `cue change: appended residual, pending="${this.uncommitted.slice(0,60)}"`);
+
       didCueChangeAppend = true;
     }
 
@@ -531,19 +564,20 @@ class TranscriptController {
       this._evictSig();
       const segment = this._createSegment(text, caption, 'genuine-repeat');
       this.committedPrefix = this.committedPrefix ? this.committedPrefix + ' ' + text : text;
-      this.committedWords = _tokens(this.committedPrefix);
+      this.committedWords = _tokens(this.committedPrefix).slice(-2048);
+      this.committedPrefix = this.committedWords.join(" ");
       this._maxCommittedCueTime = caption.startTime;
       this._counters.wordsCommitted += newWords.length;
       this._counters.segmentsCreated++;
       segments.push(segment);
-      this._log('debug', `genuine repeat committed: ${text.slice(0, 40)}`);
+
     }
 
     // Check stability for commitment (normal path)
     const segmentsFromStability = this._checkStability(caption);
     if (segmentsFromStability) segments.push(...segmentsFromStability);
 
-    this._log('debug', `reconcile: relation=${relation}, committed=${this.committedPrefix.slice(0,40)}, pending=${this.uncommitted.slice(0,40)}`);
+
 
     // Re-arm the commit timer: guarantees commitment even if this caption is
     // the last one that ever arrives (static text, speech pause).
@@ -589,7 +623,8 @@ class TranscriptController {
     const segment = this._createSegment(pending, caption, reason);
     this.committedPrefix = this.committedPrefix ?
       this.committedPrefix + ' ' + pending : pending;
-    this.committedWords = _tokens(this.committedPrefix);
+    this.committedWords = _tokens(this.committedPrefix).slice(-2048);
+    this.committedPrefix = this.committedWords.join(" ");
     this.uncommitted = '';
     this.uncommittedObservations = 0;
     this.uncommittedFirstSeen = 0;
@@ -672,6 +707,7 @@ class TranscriptController {
       text,
       textLength: text.length,
       source: sourceCaption ? sourceCaption.source : 'unknown',
+      delivery: sourceCaption?.delivery,
       sourceId: sourceCaption ? sourceCaption.id : null,
       startTime: sourceCaption && sourceCaption.startTime != null ? sourceCaption.startTime : null,
       endTime: sourceCaption && sourceCaption.endTime != null ? sourceCaption.endTime : null,
@@ -771,7 +807,7 @@ class TranscriptController {
     return true;
   }
 
-  markQueued(segmentId, audioBase64, durationSeconds, requestId) {
+  markQueued(segmentId, audioBase64, durationSeconds, requestId, videoTime) {
     const seg = this.segments.find(s => s.id === segmentId);
     if (!seg || seg.state !== 'synthesizing') return false;
     if (seg.cancelled) return false;
@@ -783,12 +819,12 @@ class TranscriptController {
     seg.timings.ttsCompletedAt = seg.queuedAt;
     // Calculate buffer lead: how early/late the segment is ready relative to target start
     if (seg.startTime != null) {
-      seg.latency.bufferLeadMs = seg.queuedAt - (seg.startTime * 1000);
+      seg.latency.bufferLeadMs = Number.isFinite(videoTime) ? (seg.startTime - videoTime) * 1000 : null;
     }
     return true;
   }
 
-  markPlaying(segmentId) {
+  markPlaying(segmentId, videoTime) {
     const seg = this.segments.find(s => s.id === segmentId);
     if (!seg || seg.state !== 'queued') return false;
     seg.state = 'playing';
@@ -797,7 +833,7 @@ class TranscriptController {
     seg.timings.playbackStartedAt = seg.playingAt;
     // Calculate scheduled lateness: actual playback start vs target start
     if (seg.startTime != null) {
-      seg.latency.scheduledLatenessMs = seg.playingAt - (seg.startTime * 1000);
+      seg.latency.scheduledLatenessMs = Number.isFinite(videoTime) ? (videoTime - seg.startTime) * 1000 : null;
     }
     return true;
   }
@@ -964,6 +1000,8 @@ class TranscriptController {
     this.uncommittedFirstSeen = 0;
     this.uncommittedObservations = 0;
     this.uncommittedCueStart = null;
+    // Increment generation for seek/navigation invalidation
+    this.generation = (this.generation || 0) + 1;
     // Cancel all non-playing segments
     for (const seg of this.segments) {
       if (seg.state !== 'playing' && seg.state !== 'completed') {
@@ -978,6 +1016,10 @@ class TranscriptController {
     this._recentSig.clear();
     this._maxCommittedCueTime = null;
     this._captionHealth.staleSince = null;
+    // Reset UtteranceAssembler
+    if (this.utteranceAssembler) {
+      this.utteranceAssembler.setGeneration(this.generation);
+    }
     this._notifyHealthChange();
   }
 }

@@ -1,16 +1,5 @@
-// AakashVani cue timeline — records the observed caption timeline of a video
-// and replays it on subsequent watches so the dub can be scheduled at the
-// EXACT cue times instead of "as soon as the TTS finishes".
-//
-// Storage: IndexedDB `aakashvani_timeline` (separate from the translation/TTS
-// caches, so eviction policies don't interact). One record per video key.
-// LRU eviction across keys, hard cap on videos and cues per video.
-// Falls back to in-memory bookkeeping when IDB is unavailable (fresh/private
-// windows) — the in-memory copy still enables exact scheduling within the session.
-
-const TIMELINE_DB = 'aakashvani_timeline';
-const TIMELINE_DB_VERSION = 1;
-const TIMELINE_STORE = 'timelines';
+// Only replay transcripts can persist. Audio and translations stay in memory.
+const TIMELINE_DB = 'avReplay3:';
 const MAX_VIDEOS = 30;               // LRU cap across all videos
 const MAX_CUES_PER_VIDEO = 4000;     // ~11 h of continuous speech at 10 cues/min
 const PERSIST_DEBOUNCE_MS = 1500;
@@ -18,30 +7,33 @@ const PERSIST_DEBOUNCE_MS = 1500;
 function _videoKeyFromLocation() {
   try {
     const u = new URL(window.location.href);
-    const v = u.searchParams.get('v');
+    const v = u.pathname === '/watch' && u.searchParams.get('v');
     if (v) return `yt:${v}`;
     const shorts = u.pathname.match(/^\/shorts\/([\w-]{6,})/);
     if (shorts) return `yt:${shorts[1]}`;
-    const embed = u.pathname.match(/^\/embed\/([\w-]{6,})/);
+    const embed = u.pathname.match(/^\/(?:embed|live)\/([\w-]{6,})/);
     if (embed) return `yt:${embed[1]}`;
+    if (u.hostname === 'youtube.com' || u.hostname.endsWith('.youtube.com')) return null;
     // Generic (e.g. local fixture server): stable per page URL.
     return `url:${u.origin}${u.pathname}`;
   } catch (_) {
-    return 'unknown';
+    return null;
   }
 }
 
 class CueTimeline {
+  static currentKey() { return _videoKeyFromLocation(); }
+
   constructor() {
     this.videoKey = _videoKeyFromLocation();
+    this.replay = [];
     this.cues = [];               // [{start, end, text, source, observedAt}]
     this._byKey = new Map();      // `${Math.round(start*10)}|${text}` → index, for dedupe
     this._loaded = false;
     this._loadedFromStorage = false;  // gates replay ownership of the caption pipeline
     this._dirty = false;
     this._persistTimer = null;
-    this._idbAvailable = true;
-    this._db = null;
+    this.enabled = false;
     this._pending = [];   // captions recorded before _load finished
   }
 
@@ -54,54 +46,26 @@ class CueTimeline {
   }
 
   async init() {
+    if (!this.videoKey) return false;
     try {
-      this._db = await this._openDb();
-      await this._load();
-      this._loaded = true;
-    } catch (e) {
-      console.warn('[AakashVani] CueTimeline: IndexedDB unavailable — timeline will not persist across reloads:', e);
-      this._idbAvailable = false;
-      this._loaded = true;
-    }
-    return this._loaded;
-  }
-
-  _openDb() {
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.open(TIMELINE_DB, TIMELINE_DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(TIMELINE_STORE)) {
-          const store = db.createObjectStore(TIMELINE_STORE, { keyPath: 'videoKey' });
-          store.createIndex('updatedAt', 'updatedAt');
+      if (typeof chrome !== 'undefined' && chrome.storage.local.getKeys) {
+        const key = TIMELINE_DB + this.videoKey;
+        const prefs = await chrome.storage.local.get(['persistentCache','mode']);
+        this.enabled = prefs.persistentCache !== false && prefs.mode !== 'off';
+        if (this.enabled) {
+          const rec = (await chrome.storage.local.get(key))[key];
+          if (rec?.videoKey === this.videoKey && Array.isArray(rec.cues)) {
+            this.cues = rec.cues;
+            this.snapshot();
+            this._loadedFromStorage = this.cues.length > 0;
+            for (const c of this.cues) this._byKey.set(this._key(c.start, c.text), true);
+          }
         }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error('timeline open failed'));
-    });
-  }
-
-  _load() {
-    return new Promise((resolve, reject) => {
-      const tx = this._db.transaction(TIMELINE_STORE, 'readonly');
-      const req = tx.objectStore(TIMELINE_STORE).get(this.videoKey);
-      req.onsuccess = () => {
-        const rec = req.result;
-        if (rec && Array.isArray(rec.cues)) {
-          this.cues = rec.cues;
-          if (this.cues.length > 0) this._loadedFromStorage = true;
-          this.cues.forEach(c => this._byKey.set(this._key(c.start, c.text), true));
-          console.log(`[AakashVani] Cue timeline loaded for ${this.videoKey}: ${this.cues.length} cues (replay mode: ${this._loadedFromStorage})`);
-        }
-        // Flush captions captured before load completed.
-        const pending = this._pending;
-        this._pending = [];
-        this._loaded = true;
-        for (const p of pending) this.record(p.text, p.start, p.end, p.source);
-        resolve();
-      };
-      req.onerror = () => reject(req.error);
-    });
+      }
+    } catch { this.enabled = false; }
+    this._loaded = true;
+    for (const c of this._pending.splice(0)) this.record(c.text,c.start,c.end,c.source,c.delivery);
+    return true;
   }
 
   get size() { return this.cues.length; }
@@ -115,12 +79,13 @@ class CueTimeline {
    * Record an observed caption. Dedupes within a 0.1s window of identical text.
    * start/end are VIDEO-time seconds (what we schedule against).
    */
-  record(text, start, end, source = 'dom') {
+  record(text, start, end, source = 'dom', delivery) {
+    if (!this.videoKey) return false;
     const norm = this._norm(text);
     if (!norm) return false;
     if (!Number.isFinite(start) || start < 0) return false;
     if (!this._loaded) {
-      this._pending.push({ text: text.trim(), start, end, source });
+      this._pending.push({ text: text.trim(), start, end, source, delivery });
       return false;
     }
     const key = this._key(start, norm);
@@ -130,7 +95,7 @@ class CueTimeline {
       start,
       end: Number.isFinite(end) && end > start ? end : start + 3,
       text: text.trim(),
-      source,
+      source, delivery,
       observedAt: Date.now(),
     });
     if (this.cues.length > MAX_CUES_PER_VIDEO) {
@@ -139,7 +104,7 @@ class CueTimeline {
       for (const c of dropped) this._byKey.delete(this._key(c.start, c.text));
     }
     this._dirty = true;
-    this._schedulePersist();
+    if (this.enabled) this._schedulePersist();
     return true;
   }
 
@@ -160,6 +125,16 @@ class CueTimeline {
     return out;
   }
 
+  // Freeze replay at load/seek so newly captured words cannot play twice.
+  snapshot() {
+    this.replay = this.cues.slice().sort((a, b) => a.start - b.start);
+  }
+
+  async close() {
+    clearTimeout(this._persistTimer);
+    await this.persistNow();
+  }
+
   _schedulePersist() {
     if (this._persistTimer) return;
     this._persistTimer = setTimeout(() => {
@@ -170,44 +145,25 @@ class CueTimeline {
   }
 
   async persistNow() {
-    if (!this._idbAvailable || !this._db) return;
-    if (!this._dirty) return;
-    this._dirty = false;
-    const rec = {
-      videoKey: this.videoKey,
-      cues: this.cues,
-      cueCount: this.cues.length,
-      updatedAt: Date.now(),
-    };
-    await new Promise((resolve, reject) => {
-      const tx = this._db.transaction(TIMELINE_STORE, 'readwrite');
-      const store = tx.objectStore(TIMELINE_STORE);
-      store.put(rec);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    // LRU across videos: keep newest MAX_VIDEOS.
-    try {
-      const all = await new Promise((resolve, reject) => {
-        const tx = this._db.transaction(TIMELINE_STORE, 'readonly');
-        const rows = [];
-        const cursor = tx.objectStore(TIMELINE_STORE).openCursor();
-        cursor.onsuccess = (e) => {
-          const c = e.target.result;
-          if (c) { rows.push({ key: c.key, updatedAt: c.value.updatedAt || 0 }); c.continue(); }
-          else resolve(rows);
-        };
-        cursor.onerror = () => reject(cursor.error);
-      });
-      if (all.length > MAX_VIDEOS) {
-        all.sort((a, b) => b.updatedAt - a.updatedAt);
-        const drop = all.slice(MAX_VIDEOS);
-        const tx = this._db.transaction(TIMELINE_STORE, 'readwrite');
-        for (const d of drop) tx.objectStore(TIMELINE_STORE).delete(d.key);
-      }
-    } catch (e) {
-      console.warn('[AakashVani] timeline LRU prune failed:', e);
+    if (!this.enabled || !this._dirty) return;
+    const store = chrome.storage.local;
+    const key = TIMELINE_DB + this.videoKey;
+    const prefs = await store.get(['persistentCache','mode']);
+    if (prefs.persistentCache === false || prefs.mode === 'off' || !this.enabled) return;
+    const keys = (await store.getKeys()).filter(k => k.startsWith(TIMELINE_DB) && k !== key);
+    if (keys.length >= MAX_VIDEOS || await store.getBytesInUse(keys) > 7000000) {
+      const rows = Object.entries(await store.get(keys)).sort((a,b)=>b[1].updatedAt-a[1].updatedAt);
+      let bytes = 0;
+      await store.remove(rows.filter(([,r],i) => {
+        bytes += new Blob([JSON.stringify(r)]).size;
+        return i >= MAX_VIDEOS - 1 || bytes > 6000000;
+      }).map(([k])=>k));
     }
+    if (!this.enabled) return;
+    this._dirty = false;
+    try {
+      await store.set({[key]: {videoKey:this.videoKey, cues:this.cues, updatedAt:Date.now()}});
+    } catch { this._dirty = true; }
   }
 }
 

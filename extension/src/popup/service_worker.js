@@ -61,7 +61,7 @@ async function getActiveYoutubeTab() {
 }
 
 async function getSettings() {
-  return chrome.storage.local.get(['mode', 'language', 'apiKey', 'cloudFallback', 'ducking', 'engineUrl']);
+  return chrome.storage.local.get(['mode', 'language', 'apiKey', 'cloudFallback', 'ttsBackend', 'ducking', 'engineUrl']);
 }
 
 async function getEngineUrl() {
@@ -69,8 +69,8 @@ async function getEngineUrl() {
   const url = (engineUrl || DEFAULT_ENGINE).trim();
   try {
     const u = new URL(url);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('bad protocol');
-    return url;
+    if (!['localhost','127.0.0.1'].includes(u.hostname) || u.protocol !== 'http:' || u.username || u.password || u.href !== u.origin + '/') throw new Error('bad protocol');
+    return u.origin;
   } catch {
     console.warn('[AakashVani] invalid engineUrl, falling back to', DEFAULT_ENGINE);
     return DEFAULT_ENGINE;
@@ -93,9 +93,7 @@ async function ensureOffscreenDocument(reasons = ['DOM_PARSER']) {
       await chrome.offscreen.createDocument({
         url: OFFSCREEN_PATH,
         reasons,
-        justification: reasons.includes('USER_MEDIA')
-          ? 'Capturing active-tab audio for ASR fallback when video captions are unavailable, plus translation orchestrator'
-          : 'Chrome Translator API requires page context (not available in service workers)',
+        justification: 'Chrome Translator API requires page context',
       });
       await new Promise((r) => setTimeout(r, 250));
     } catch (e) {
@@ -137,9 +135,10 @@ async function translateViaOffscreen(payload, retries = 2) {
 }
 
 // ---- TTS (Piper ONNX + Sarvam AI Bulbul) ----
-async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '') {
+async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '', alternate = false, seconds = null, voiceId = null) {
   const engine = await getEngineUrl();
   const isPiper = backend === 'piper';
+  if (!['piper','sarvam'].includes(backend)) throw new Error('Unsupported voice provider');
   const isSarvam = backend === 'sarvam';
   // Piper has no Kannada voice; route Kannada to the local Indic Tiny TTS model.
   const isIndicTiny = isPiper && language === 'kn-IN';
@@ -150,6 +149,14 @@ async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '') 
     : (isPiper ? '/api/v1/tts/piper' : '/api/v1/tts');
 
   const body = { text, target_lang: language || 'te-IN' };
+
+  if (isPiper && !isIndicTiny && seconds) body.target_seconds = seconds;
+  if (voiceId && isPiper && !isIndicTiny) body.voice_id = voiceId;
+  else if (alternate) {
+    if (isIndicTiny) body.voice = 'male';
+    else if (isPiper) body.alternate = true;
+    else if (isSarvam) body.speaker = 'ritu';
+  }
 
   // Forward the Sarvam API key only when calling the Sarvam TTS endpoint.
   // The key is never logged and never echoed back to the client.
@@ -164,7 +171,7 @@ async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '') 
   try {
     const res = await fetch(`${engine}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' }, redirect: 'error',
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -204,7 +211,7 @@ async function synthesizeSpeechStream(text, language, tabId) {
   try {
     const res = await fetch(`${engine}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' }, redirect: 'error',
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -281,7 +288,7 @@ async function prepareCheckpoint(lang, backend = 'piper') {
   const isPiper = backend === 'piper';
   const start = await fetch(`${engine}/api/v1/${isPiper ? 'tts/piper' : 'tts'}/prepare`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json' }, redirect: 'error',
     body: JSON.stringify({ lang }),
   });
   const startData = await start.json().catch(() => ({}));
@@ -290,7 +297,13 @@ async function prepareCheckpoint(lang, backend = 'piper') {
     await new Promise((r) => setTimeout(r, 2000));
     const st = await fetch(`${engine}/api/v1/${isPiper ? 'tts/piper' : 'tts'}/prepare/status?lang=${encodeURIComponent(lang)}`).then((r) => r.json()).catch(() => null);
     if (!st) continue;
-    chrome.runtime.sendMessage({ type: 'CHECKPOINT_PROGRESS', lang, backend, status: st.status, progress: st.progress, error: st.error }).catch(() => {});
+    const update = {type:'CHECKPOINT_PROGRESS',lang,backend,status:st.status,progress:st.progress,error:st.error};
+    chrome.runtime.sendMessage(update).catch(() => {});
+    if (['ready','error'].includes(st.status)) {
+      for (const tab of await chrome.tabs.query({url:['https://www.youtube.com/*','http://localhost:8080/*','http://127.0.0.1:8080/*']})) {
+        chrome.tabs.sendMessage(tab.id,update).catch(()=>{});
+      }
+    }
     if (st.status === 'ready') return { ok: true };
     if (st.status === 'error') return { ok: false, error: st.error };
   }
@@ -331,103 +344,22 @@ async function warmLanguage(language, backend) {
   return result;
 }
 
-// ---- ASR fallback: capture active-tab audio → local Whisper transcription ----
-// Flow (user gesture required):
-//   popup toggle (ASR_ENABLE) → tabCapture.getMediaStreamId → offscreen document
-//   → getUserMedia(tab stream) → AudioContext 16 kHz → PCM chunks (~2 s)
-//   → ASR_CHUNK → POST {engine}/api/v1/asr → ASR_RESULT broadcast → dub pipeline.
-// Every failure mode surfaces as ASR_ERROR with a stable code.
-
-function asrError(code, message) {
-  return { ok: false, error: { code, message: String(message || code) } };
-}
-
-async function startASR(tabId) {
-  if (!chrome.tabCapture || !chrome.tabCapture.getMediaStreamId) {
-    return asrError('asr_tabcapture_unavailable',
-      'chrome.tabCapture is unavailable — check manifest permission "tabCapture"');
+// Reply on the originating message channel. No transcript broadcasts.
+async function recognizeSpeech(engine, msg) {
+  const { asrFallback } = await chrome.storage.local.get(['asrFallback']);
+  if (!asrFallback || !['localhost', '127.0.0.1', '[::1]'].includes(new URL(engine).hostname)) {
+    return { ok: false, code: 'asr_disabled', message: 'Enable speech recognition with a local engine.' };
   }
-  await ensureOffscreenDocument(['USER_MEDIA', 'DOM_PARSER']);
-
-  let streamId;
-  try {
-    streamId = await new Promise((resolve, reject) => {
-      chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
-        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve(id);
-      });
-    });
-  } catch (e) {
-    // Permission denied / no media in tab / not a user gesture
-    return asrError('asr_permission_denied', e.message || 'tabCapture denied');
-  }
-  if (!streamId) {
-    return asrError('asr_permission_denied', 'tabCapture returned no stream id');
-  }
-
-  const engine = await getEngineUrl();
-  const settings = await getSettings();
-  const started = await new Promise((resolve) => {
-    chrome.runtime.sendMessage({
-      type: 'OFFSCREEN_ASR_START',
-      streamId,
-      engineUrl: engine,
-      language: settings.language || '',
-    }, (resp) => {
-      if (chrome.runtime.lastError) resolve(asrError('asr_offscreen_failed', chrome.runtime.lastError.message));
-      else resolve(resp || asrError('asr_offscreen_failed', 'no response from offscreen document'));
-    });
+  const res = await fetch(engine + '/api/v1/asr', {
+    method: 'POST', redirect: 'error',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ audio: msg.audio, language: msg.language || null }),
+    signal: AbortSignal.timeout(20000),
   });
-  return started && started.ok ? { ok: true } : (started || asrError('asr_offscreen_failed', 'start failed'));
-}
-
-async function stopASR() {
-  await ensureOffscreenDocument(['USER_MEDIA', 'DOM_PARSER']);
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: 'OFFSCREEN_ASR_STOP' }, (resp) => {
-      if (chrome.runtime.lastError) resolve(asrError('asr_offscreen_failed', chrome.runtime.lastError.message));
-      else resolve(resp || { ok: true, stopped: false });
-    });
-  });
-}
-
-// Transcribe one PCM chunk and broadcast the result into content pages.
-async function handleASRChunk(msg) {
-  const engine = await getEngineUrl();
-  try {
-    const res = await fetch(`${engine}/api/v1/asr`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audio: msg.audio, language: msg.language || '' }),
-      signal: AbortSignal.timeout(20000),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) {
-      const detail = data.detail || {};
-      chrome.runtime.sendMessage({
-        type: 'ASR_ERROR',
-        code: detail.code || `asr_http_${res.status}`,
-        message: detail.message || `ASR request failed (${res.status})`,
-      }).catch(() => {});
-      return;
-    }
-    // Empty transcripts (pure music / silence / VAD) are legitimately skipped.
-    if (!data.text || !String(data.text).trim()) return;
-    chrome.runtime.sendMessage({
-      type: 'ASR_RESULT',
-      text: data.text,
-      seq: msg.seq,
-      duration: data.duration_seconds,
-      provider: data.provider,
-      model: data.model,
-    }).catch(() => {});
-  } catch (e) {
-    chrome.runtime.sendMessage({
-      type: 'ASR_ERROR',
-      code: 'asr_transport_error',
-      message: String(e.message || e),
-    }).catch(() => {});
-  }
+  const data = await res.json();
+  if (!res.ok || !data.ok) return { ok: false, code: data.detail?.code || 'asr_error',
+    message: data.detail?.message || 'Speech recognition failed' };
+  return data;
 }
 
 // ---- Message router ----
@@ -436,10 +368,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     try {
       const engine = await getEngineUrl();
 
+      if (['TRANSLATE','TTS_ONLY','TTS_STREAM','PREPARE_LANGUAGE','ASR_CHUNK'].includes(msg.type)) {
+        const prefs = await getSettings();
+        if (prefs.mode === 'off' || msg.mode === 'off' ||
+            (msg.backend === 'sarvam' && prefs.ttsBackend !== 'sarvam')) {
+          sendResponse({ok:false, error:'Provider disabled'});
+          return;
+        }
+      }
+      if (msg.type === 'SPEAKER_WINDOW') {
+        const prefs = await chrome.storage.local.get(['mode','podcastSpeakers']);
+        if (prefs.mode === 'off' || !prefs.podcastSpeakers || !sender.tab || !msg.audio || msg.audio.length > 200000) {
+          sendResponse({ok:false});
+          return;
+        }
+        const response = await fetch(engine + '/api/v1/asr/speaker', {
+          method:'POST', redirect:'error', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({audio:msg.audio}), signal:AbortSignal.timeout(5000),
+        });
+        sendResponse(response.ok ? await response.json() : {ok:false});
+        return;
+      }
       if (msg.type === 'PING_ENGINE') {
         const res = await fetch(`${engine}/api/v1/health`, { signal: AbortSignal.timeout(3000) });
         const data = await res.json().catch(() => ({}));
-        sendResponse({ ok: res.ok, tts_loaded: !!data.tts_loaded });
+        sendResponse({ ok: res.ok, tts_loaded: !!data.tts_loaded, speakerAvailable: !!data.speaker_available, secondVoices:data.second_voices || {} });
 
       } else if (msg.type === 'TRANSLATE') {
         // All translation goes through offscreen document
@@ -447,8 +400,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const result = await translateViaOffscreen({
           text: msg.text,
           targetLang: msg.language || settings.language || 'te-IN',
-          mode: msg.mode || settings.mode || 'auto',
-          apiKey: msg.apiKey || settings.apiKey || '',
+          mode: settings.mode || 'auto',
+          cloudFallback: settings.cloudFallback === true,
+          apiKey: settings.mode === 'cloud' || (settings.mode !== 'edge' && settings.cloudFallback === true)
+            ? settings.apiKey || '' : '',
           engineUrl: engine,
         });
         // Broadcast translation errors to UI so the popup can display them
@@ -459,12 +414,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       } else if (msg.type === 'TTS_ONLY') {
         const settings = await getSettings();
-        // Prefer the message-passed key (from sync_controller, which reads
-        // chrome.storage.local), falling back to the storage read here.
-        const apiKey = msg.apiKey || settings.apiKey || '';
+        const apiKey = settings.apiKey || '';
         let tts;
         try {
-          tts = await synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey);
+          tts = msg.voiceId
+            ? await synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey, false, msg.seconds, msg.voiceId)
+            : await synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey, msg.alternate, msg.seconds);
         } catch (e) {
           const m = String(e.message || e);
           // Only Sarvam auth failures should prompt for a key; local backends
@@ -495,7 +450,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       } else if (msg.type === 'TTS_STREAM') {
         // Streaming TTS for Piper: forward stream to content script for playback
         // (service workers cannot play audio directly)
-        const tab = await getActiveYoutubeTab();
+        const tab = sender.tab;
         if (!tab) {
           sendResponse({ ok: false, error: { message: 'No YouTube tab found for audio playback' } });
           return;
@@ -509,28 +464,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: { message: e.message || 'TTS stream failed' } });
         }
 
-      } else if (msg.type === 'ASR_ENABLE') {
-        // Requires a user-gesture invocation (popup click) — activeTab gets
-        // granted, and the tab shows the capture indicator.
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab || !tab.id) {
-          sendResponse(asrError('asr_no_tab', 'no active tab'));
-        } else {
-          sendResponse(await startASR(tab.id));
-        }
-
-      } else if (msg.type === 'ASR_DISABLE') {
-        sendResponse(await stopASR());
-
       } else if (msg.type === 'PREPARE_LANGUAGE') {
         warmLanguage(msg.language, msg.backend)
           .then((r) => sendResponse(r))
           .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
 
       } else if (msg.type === 'ASR_CHUNK') {
-        // Fire-and-forget: offscreen capture continues while transcription runs.
-        handleASRChunk(msg).catch(() => {});
-        sendResponse({ ok: true, accepted: true });
+        sendResponse(await recognizeSpeech(engine, msg));
 
       } else if (msg.type === 'REGISTER_YOUTUBE_TAB') {
         // tabId comes from sender.tab.id (content script's tab)

@@ -23,6 +23,12 @@
     }
   });
 
+  function activeVideo() {
+    return document.querySelector('ytd-reel-video-renderer[is-active] video') ||
+      document.querySelector('#movie_player video.html5-main-video') ||
+      document.querySelector('video');
+  }
+
   const CAPTION_STABILITY_MS = 300;
   const DEFAULT_CAPTION_DURATION = 3;
   const MAX_TEXTTRACK_STATES = 20;
@@ -131,15 +137,33 @@
     };
   }
 
+  // Reused players may retain the previous video's DOM and TextTrack cues.
+  // Quarantine by object identity so a new caption can repeat the same words.
+  const retained = new WeakMap();
+  function snapshotPlayer() {
+    for (const node of document.querySelectorAll('.ytp-caption-segment, .ytp-caption-window-container .caption-visual-line')) {
+      retained.set(node, node.textContent);
+    }
+    for (const track of activeVideo()?.textTracks || []) {
+      for (const cue of Array.from(track.activeCues || [])) retained.set(cue, cue.text);
+    }
+  }
+  function fresh(node, text) {
+    if (retained.has(node) && retained.get(node) === text) return false;
+    retained.delete(node);
+    return true;
+  }
+
   function readCaptionFromTextTrack() {
     try {
-      const v = document.querySelector('video');
+      const v = activeVideo();
       if (!v || !v.textTracks) return null;
       let idx = 0;
       for (const tr of v.textTracks) {
         if (tr.mode === 'showing' && tr.activeCues && tr.activeCues.length) {
           const source = idx === 0 ? 'texttrack' : `texttrack-${idx}`;
           const cues = Array.from(tr.activeCues)
+            .filter(cue => fresh(cue, cue.text))
             .map((cue) => makeCaption(cue, source))
             .filter((caption) => isSpokenCaption(caption.text));
           if (cues.length) return cues;
@@ -151,11 +175,13 @@
   }
 
   function readCaptionFromDOM() {
-    const v = document.querySelector('video');
-    const segs = document.querySelectorAll('.ytp-caption-segment');
+    const v = activeVideo();
+    const player = v?.closest?.('.html5-video-player') || document;
+    const segs = player.querySelectorAll('.ytp-caption-segment');
     if (segs.length) {
       const parts = [];
       for (const seg of Array.from(segs)) {
+        if (!fresh(seg, seg.textContent)) continue;
         const part = (seg.textContent || '').trim();
         // YouTube can briefly render the same line twice during a re-render.
         if (part && !parts.includes(part)) parts.push(part);
@@ -163,8 +189,8 @@
       const text = cleanCaptionText(parts.join(' '));
       if (isSpokenCaption(text)) return [makeUntimedCaption(text, 'dom', v ? v.currentTime : null)];
     }
-    const win = document.querySelector('.ytp-caption-window-container .caption-visual-line');
-    if (win) {
+    const win = player.querySelector('.ytp-caption-window-container .caption-visual-line');
+    if (win && fresh(win, win.textContent)) {
       const text = cleanCaptionText(win.textContent || '');
       if (isSpokenCaption(text)) return [makeUntimedCaption(text, 'dom', v ? v.currentTime : null)];
     }
@@ -283,7 +309,7 @@
   const _recentIds = new Set();
 
   function getVideoTime() {
-    const v = document.querySelector('video');
+    const v = activeVideo();
     return v && Number.isFinite(v.currentTime) ? v.currentTime : Date.now() / 1000;
   }
 
@@ -390,10 +416,7 @@
     } else {
       controller.enqueue(caption);
     }
-    console.log(
-      `[AakashVani] dispatch → ${JSON.stringify(text).slice(0, 160)} ` +
-      `id=${caption.id} (${reason})`
-    );
+
   }
 
   function scheduleDispatch(state) {
@@ -541,7 +564,10 @@
     }
   }
 
+  let navigating = false;
   function onCaptionObserved() {
+    if (controller._settingsReady === false || controller.settings?.mode === 'off' || controller._inAd) return;
+    if (navigating || (controller.video && controller.video !== activeVideo())) return;
     const captions = readCaption();
     if (!captions || !captions.length) return;
     processCaptions(captions);
@@ -563,8 +589,24 @@
     } catch (_) {}
   }
 
+  let adObserver;
   function observeCaptions() {
-    const player = document.querySelector('.html5-video-player') || document.body;
+    const player = activeVideo()?.closest?.('.html5-video-player') || document.querySelector('.html5-video-player') || document.body;
+    adObserver?.disconnect();
+    const checkAd = () => {
+      const active = !!player.classList?.contains('ad-showing');
+      if (!!controller._inAd === active) return;
+      controller._inAd = active;
+      resetCaptionState(false);
+      if (active) controller.flush();
+      else {
+        snapshotPlayer();
+        controller._startSpeech?.();
+      }
+    };
+    checkAd();
+    adObserver = new MutationObserver(checkAd);
+    adObserver.observe(player, {attributes:true, attributeFilter:['class']});
     if (observer) observer.disconnect();
     observer = new MutationObserver(onCaptionObserved);
     // characterData is needed because YouTube sometimes updates a text node in
@@ -582,7 +624,7 @@
     }
 
     try {
-      const v = document.querySelector('video');
+      const v = activeVideo();
       if (v && v.textTracks) {
         for (const tr of v.textTracks) attachTrackListener(tr);
         // YouTube may create its TextTrack after this script starts.
@@ -609,7 +651,7 @@
       _videoRefs = null;
     }
 
-    const v = document.querySelector('video');
+    const v = activeVideo();
     if (!v) return;
 
     controller.attach(v);
@@ -618,6 +660,7 @@
     let _lastSeekTime = v.currentTime;
 
     const timeupdateHandler = () => {
+      controller.checkSpeechFallback?.();
       // Do not update during an in-progress seek; the seeked handler needs the
       // pre-seek time to measure the jump.
       if (!v.seeking) _lastSeekTime = v.currentTime;
@@ -631,7 +674,7 @@
       const seekTo = v.currentTime;
       _lastSeekTime = v.currentTime;
 
-      if (delta < 0.5) {
+      if (delta < 0.5 && !controller._buffer) {
         console.log(`[AakashVani] micro-seek (${delta.toFixed(2)}s) — skipping flush`);
         return;
       }
@@ -643,9 +686,17 @@
       // direction/distance when deciding whether to preserve the cache window.
       controller.recordSeek?.({ direction: seekDirection, distance: seekDistance, from: seekFrom, to: seekTo });
       controller.flush(preserveCache);
+      controller._startSpeech?.();
     };
-    const pauseHandler = () => controller.pauseDubbed?.();
-    const playHandler = () => controller.resumeDubbed?.();
+    const pauseHandler = () => {
+      if (controller._buffer && v.ended) return;
+      if (controller._buffer) controller._buffer.pause();
+      else controller.pauseDubbed?.();
+    };
+    const playHandler = () => {
+      controller._buffer?.resume();
+      controller.resumeDubbed?.();
+    };
     const rateChangeHandler = () => controller.handleRateChange?.(v.playbackRate);
 
     v.addEventListener('seeked', seekedHandler);
@@ -657,9 +708,43 @@
     _videoRefs = { video: v, seeked: seekedHandler, pause: pauseHandler, play: playHandler, timeupdate: timeupdateHandler, ratechange: rateChangeHandler };
   }
 
-  document.addEventListener('yt-navigate-finish', () => {
+  document.addEventListener('ended', e => {
+    if (e.target !== controller.video || navigating) return;
+    controller._speaker?.finishWindow();
+    controller._capture?.finishWindow();
+    controller.transcriptController?.utteranceAssembler?.flushAll();
+  },true);
+
+  for (const event of ['volumechange', 'waiting', 'playing']) {
+    document.addEventListener(event, e => {
+      if (e.target !== controller.video || navigating) return;
+      if (controller._buffer) {
+        if (event === 'volumechange') controller._buffer.volumeChanged();
+        if (event === 'waiting') controller._buffer.pause();
+        if (event === 'playing') controller._buffer.resume();
+        return;
+      }
+      if (event === 'volumechange') controller.scheduler?.syncVolume?.();
+      if (event === 'waiting') { controller.scheduler.buffering = true; controller.pauseDubbed(); }
+      if (event === 'playing') { controller.scheduler.buffering = false; controller.resumeDubbed(); }
+    }, true);
+  }
+
+  document.addEventListener('yt-navigate-start', () => {
+    snapshotPlayer();
+    navigating = true;
     resetCaptionState(false);
-    controller.flush();
+    controller.beginNavigation?.();
+  });
+
+  document.addEventListener('yt-navigate-finish', () => {
+    if (!navigating && controller._currentVideo?.() === false) {
+      snapshotPlayer();
+      controller.beginNavigation?.();
+    }
+    navigating = false;
+    resetCaptionState(false);
+    if (!controller.beginNavigation) controller.flush();
     bindVideo();
     observeCaptions();
   });
@@ -667,8 +752,24 @@
   bindVideo();
   observeCaptions();
 
+  controller._initPromise?.then(onCaptionObserved);
+
+  // The player can mount after navigation finishes, or be replaced on Shorts.
+  document.addEventListener('loadedmetadata', event => {
+    if (navigating || event.target !== activeVideo()) return;
+    if (event.target === _videoRefs?.video && controller._currentVideo?.()) return;
+    resetCaptionState(false);
+    controller.beginNavigation?.();
+    bindVideo();
+    observeCaptions();
+  }, true);
+
   // Cleanup on page unload/refresh to clear timers and prevent leaks
   window.addEventListener('pagehide', () => {
+    controller._closeBuffer?.();
+    controller._speaker?.stop();
+    controller._speaker = null;
+    controller._deactivateAsr?.('pagehide');
     resetCaptionState(false);
     try { controller.persistTimeline?.(); } catch (_) {}
     console.log('[AakashVani] pagehide — caption state reset');

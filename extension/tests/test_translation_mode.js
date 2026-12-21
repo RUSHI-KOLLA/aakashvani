@@ -165,7 +165,7 @@ async function run() {
     const res = await env.invokeTranslate({
       text: 'Hello world',
       targetLang: 'te-IN',
-      mode: 'auto',
+      mode: 'auto', cloudFallback: true,
       apiKey: 'test-key',
       engineUrl: 'http://127.0.0.1:8000',
     });
@@ -180,7 +180,7 @@ async function run() {
     const res = await env.invokeTranslate({
       text: 'Hello world',
       targetLang: 'te-IN',
-      mode: 'auto',
+      mode: 'auto', cloudFallback: true,
       apiKey: 'bad-key',
       engineUrl: 'http://127.0.0.1:8000',
     });
@@ -395,8 +395,8 @@ async function run() {
   assert(sc.includes("const backend = this.settings.ttsBackend || 'piper'"), 'sync_controller still computes ttsBackend independently of mode');
   assert(sc.includes("`${translated}|${lang}|${backend}`"), 'sync_controller TTS cache key still includes backend');
   const sw = fs2.readFileSync(path2.join(SRC2, 'service_worker.js'), 'utf8');
-  assert(sw.includes("const apiKey = msg.apiKey || settings.apiKey || ''"), 'service worker derives apiKey from message or storage');
-  assert(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey)"), 'service worker passes resolved apiKey to TTS');
+  assert(sw.includes("const apiKey = settings.apiKey || ''"), 'service worker derives apiKey from storage');
+  assert(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey, msg.alternate, msg.seconds)"), 'service worker passes resolved apiKey to TTS');
   assert(sw.includes("tts.provider"), 'service worker still forwards TTS provider metadata');
 
   section('Edge mode — no duplicate cloud requests on repeated failures');

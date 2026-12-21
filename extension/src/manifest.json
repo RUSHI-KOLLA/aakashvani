@@ -4,7 +4,7 @@
   "version": "1.2.0",
   "description": "Real-time Indic video dubbing via the local AakashVani engine.",
   "id": "aakashvani-dubbing",
-  "permissions": ["storage", "scripting", "offscreen", "tabs", "tabCapture"],
+  "permissions": ["storage", "scripting", "offscreen", "tabs"],
   "host_permissions": [
     "http://127.0.0.1:*/*",
     "http://localhost:*/*",
@@ -20,11 +20,15 @@
       ],
       "js": [
         "popup/transcript_controller.js",
-        "popup/persistent_cache.js",
+        "popup/utterance_assembler.js",
+        "popup/contextual_translator.js",
         "popup/jitter_buffer.js",
         "popup/audio_playout.js",
         "popup/metrics_collector.js",
         "popup/cue_timeline.js",
+        "popup/live_speech.js",
+        "popup/speaker_tracker.js",
+        "popup/video_buffer.js",
         "popup/sync_controller.js",
         "popup/content.js"
       ],
