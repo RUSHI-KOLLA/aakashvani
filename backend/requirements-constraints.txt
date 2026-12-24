@@ -1,0 +1,13 @@
+# Direct dependencies tested with Python 3.12 on Linux.
+fastapi==0.162.0
+uvicorn==0.54.0
+httpx==0.28.1
+pydantic==2.14.1
+python-dotenv==1.2.4
+soundfile==0.14.0
+numpy==2.5.4
+onnxruntime==1.31.1
+piper-tts==1.8.0
+phonemizer==3.4.0
+bhashantar==0.1.1
+faster-whisper==1.2.1

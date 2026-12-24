@@ -1,10 +1,13 @@
-"""Translation router — Sarvam cloud NMT (BYOK)."""
+"""Translation router — Sarvam cloud NMT (BYOK) + local IndicTrans2 fallback."""
 
+import asyncio
 import os
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+
+from app.services import local_translate_service
 
 router = APIRouter(prefix="/api/v1", tags=["Translation"])
 
@@ -64,3 +67,35 @@ async def translate_text(req: TranslateRequest):
     if not translated:
         raise HTTPException(status_code=502, detail="Sarvam response missing translated_text")
     return {"translated_text": translated, "source": "sarvam"}
+
+
+class LocalTranslateRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    target_lang: str = "kn-IN"
+
+
+@router.post("/translate/local")
+async def translate_local(req: LocalTranslateRequest):
+    """Local English→Indic translation (IndicTrans2 int8, no cloud key)."""
+    if not local_translate_service.is_available():
+        raise HTTPException(
+            status_code=503,
+            detail="Local translation is not installed (pip install bhashantar).",
+        )
+    if req.target_lang not in local_translate_service.LANG_TAGS:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": f"local translation does not support '{req.target_lang}'.",
+                "supported_languages": local_translate_service.supported_languages(),
+            },
+        )
+    try:
+        translated = await asyncio.to_thread(
+            local_translate_service.translate, req.text, req.target_lang
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"local translation failed: {exc}")
+    return {"translated_text": translated, "source": "local"}

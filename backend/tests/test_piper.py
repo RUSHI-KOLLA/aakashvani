@@ -111,6 +111,14 @@ def test_piper_synthesize_real_telugu():
     assert_(int((data != 0).sum()) > 0, "audio contains signal")
     assert_(piper_tts.is_loaded(), "tts marked loaded after synthesize")
     assert_(piper_tts.current_language() == "te-IN", "current language te-IN")
+    # Edge silences are trimmed: a short utterance must start speaking almost
+    # immediately instead of after Piper's 0.3s+ leading pad.
+    import numpy as np
+    sig = np.abs(data)
+    peak = float(sig.max()) if sig.size else 0.0
+    above = np.flatnonzero(sig > max(0.01, peak * 0.02))
+    lead = (above[0] / sr) if above.size else 999.0
+    assert_(lead < 0.25, f"leading silence trimmed ({lead:.2f}s)")
     print(f"  Telugu synth: {len(wav)} bytes, {dur:.2f}s, sr={sr}, nonzero={int((data != 0).sum())}")
 
 
@@ -175,6 +183,21 @@ def test_piper_unsupported_lang():
             assert_("Unsupported target language" in str(exc), f"{lang} unsupported: {exc}")
 
 
+def test_piper_sanitize_brand_splitting():
+    # CamelCase brands/acronyms are split so espeak pronounces them as
+    # separate words/letters (GenZ -> "Gen Z", ChatGPT -> "Chat GPT").
+    cases = {
+        "GenZ and ChatGPT": "Gen Z and Chat GPT",
+        "iPhone15": "i Phone 15",
+        "APIKey": "API Key",
+        "YouTube and TikTok": "You Tube and Tik Tok",
+        "నమస్తే": "నమస్తే",
+    }
+    for src, expected in cases.items():
+        got = piper_tts._sanitize_text(src)
+        assert_(got == expected, f"sanitize {src!r} -> {got!r}, expected {expected!r}")
+
+
 def test_piper_empty_text():
     assert wait_available("te-IN")
     import asyncio
@@ -183,6 +206,62 @@ def test_piper_empty_text():
         assert_(False, "expected ValueError for empty text")
     except ValueError as exc:
         assert_("empty text" in str(exc).lower(), f"empty text error: {exc}")
+
+
+def test_piper_broken_stdout():
+    """A dead stdout must not turn a synthesis failure into an HTTP 500.
+
+    The error handlers used print(), which raises BrokenPipeError when the
+    server's stdout is a pipe whose reader has gone away.  That escaped the
+    handler as an unhandled exception.
+    """
+    import asyncio
+
+    class BrokenStdout:
+        def write(self, _data):
+            raise BrokenPipeError("stdout pipe is closed")
+
+        def flush(self):
+            raise BrokenPipeError("stdout pipe is closed")
+
+    assert wait_available("te-IN")
+
+    # The service layer must report the real failure, not a BrokenPipeError.
+    old_stdout = sys.stdout
+    sys.stdout = BrokenStdout()
+    try:
+        asyncio.run(piper_tts.synthesize("   !!!   ", "te-IN"))
+        err = None
+    except ValueError as exc:
+        err = exc
+    except Exception as exc:  # pragma: no cover - the regression
+        err = exc
+    finally:
+        sys.stdout = old_stdout
+    assert_(
+        isinstance(err, ValueError),
+        f"a broken stdout does not mask the real error (got {type(err).__name__}: {err})",
+    )
+
+    # And the HTTP layer must return a normal error response, not a 500.
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    old_stdout = sys.stdout
+    sys.stdout = BrokenStdout()
+    try:
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/v1/tts/piper",
+                json={"text": "   !!!   ", "target_lang": "te-IN"},
+            )
+        status = resp.status_code
+    except Exception as exc:  # pragma: no cover - the regression
+        status = f"exception: {exc}"
+    finally:
+        sys.stdout = old_stdout
+    assert_(status != 500, f"/api/v1/tts/piper does not return 500 with a broken stdout (got {status})")
 
 
 if __name__ == "__main__":
@@ -194,5 +273,6 @@ if __name__ == "__main__":
     test_piper_missing_model_scenario()
     test_piper_unsupported_lang()
     test_piper_empty_text()
+    test_piper_broken_stdout()
     print(f"\nPIPER TESTS: {PASS} pass, {FAIL} fail")
     sys.exit(1 if FAIL else 0)

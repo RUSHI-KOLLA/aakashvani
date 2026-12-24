@@ -63,13 +63,14 @@
 
     <div class="video-badge missing" id="video-status">Checking video...</div>
 
+    <p id="playback-stats" class="hint" aria-live="polite"></p>
     <label>Mode</label>
     <div class="row" style="margin-bottom:12px">
         <div>
             <select id="mode">
                 <option value="off">Off — Disabled</option>
-                <option value="auto" selected>Auto (Free: GTX + Local TTS)</option>
-                <option value="edge">Edge (Chrome Translate + Local Piper TTS)</option>
+                <option value="auto" selected>Auto (local translation first)</option>
+                <option value="edge">Edge (local translation only)</option>
                 <option value="cloud">Cloud (Sarvam, BYOK, Paid)</option>
             </select>
         </div>
@@ -91,6 +92,8 @@
         <option value="sarvam">Sarvam AI (cloud, requires API key)</option>
     </select>
 
+    <p class="hint" id="voice-status"></p>
+    <button type="button" id="prepare" hidden>Download local voice</button>
     <div class="section-title">Sarvam API (Cloud Mode)</div>
     <label>API Key</label>
     <input type="password" id="api-key" placeholder="Paste your Sarvam API key">
@@ -98,24 +101,76 @@
 
     <label style="display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:0; margin-bottom:12px; font-weight:500; color:#e2e8f0">
         <input type="checkbox" id="cloud-fallback" style="width:auto; margin:0">
-        Allow paid cloud fallback when edge fails
+        Allow paid translation if local translation fails in Auto
     </label>
 
-    <div class="section-title">Experimental — ASR Fallback</div>
+    <div class="section-title">Local speech recognition</div>
     <label style="display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:0; margin-bottom:4px; font-weight:500; color:#e2e8f0">
         <input type="checkbox" id="asr-fallback" style="width:auto; margin:0">
         Speech recognition when captions are unavailable
     </label>
+    <p class="hint">From play until captions appear, send video audio to your localhost engine. Protected videos may block capture. Use English speech. First playback can lag several seconds.</p>
     <p class="hint" id="asr-status-hint">Requires: ./venv/bin/pip install -r requirements-asr.txt</p>
 
+    <label style="text-transform:none;letter-spacing:0">
+      <input type="checkbox" id="two-voices" style="width:auto">
+      Two voice registers (experimental)
+    </label>
+    <p class="hint">For uncaptioned speech with distinct pitches. Similar voices may be confused.</p>
     <label>Engine URL</label>
     <input type="text" id="engine-url" value="http://127.0.0.1:8000" placeholder="http://127.0.0.1:8000">
 
+    <div class="section-title">Podcast voices</div>
+    <label style="text-transform:none;letter-spacing:0">
+      <input type="checkbox" id="podcast-speakers" style="width:auto">
+      Two speakers · local Piper
+    </label>
+    <p class="hint">Sends source audio to localhost for anonymous speaker matching even with captions. Does not enable transcription. Overlapping or similar voices may be confused. Replaces pitch registers when enabled.</p>
+    <p class="hint" id="speaker-status"></p>
+    <div class="section-title">Picture and speech</div>
+    <label for="sync-buffer">Video buffer (experimental)</label>
+    <select id="sync-buffer">
+      <option value="0">Off · direct playback</option>
+      <option value="4">4 seconds · captions</option>
+      <option value="8">8 seconds · speech recognition</option>
+      <option value="12">12 seconds · slower computers</option>
+    </select>
+    <p class="hint">Delays the picture and original audio at 1× speed. Allow up to 4 extra seconds for startup. Uses local memory and CPU. Player controls and captions follow the live source. Tight phrases can play up to 1.6× faster. Changing this restarts buffering.</p>
     <div class="section-title">Audio</div>
     <div class="slider-wrap">
-        <label>Ducking Volume <span class="slider-val" id="vol-val">10%</span></label>
-        <input type="range" id="ducking" min="0" max="30" value="10">
+        <label>Original audio <span class="slider-val" id="vol-val">0%</span></label>
+        <input type="range" id="ducking" min="0" max="30" value="0">
     </div>
+
+    <p class="hint">At 0%, only the dub plays once it starts. Raising this also brings back the original voices.</p>
+
+    <div class="section-title">Advanced</div>
+    <label>Cache Window (seconds)</label>
+    <div class="slider-wrap">
+        <input type="range" id="cache-window" min="0" max="300" value="30">
+        <span class="slider-val" id="cache-window-val">30s</span>
+    </div>
+    <p class="hint">Segments within this window are preserved on seek (rewind). 0 = always regenerate.</p>
+
+    <label>Late Segment Policy</label>
+    <select id="late-policy">
+        <option value="drop">Drop late segments</option>
+        <option value="play">Play immediately</option>
+        <option value="reschedule" selected>Reschedule to play ASAP (default)</option>
+        <option value="compress">Compress (up to 1.12× correction)</option>
+    </select>
+    <p class="hint">What to do when dub audio arrives after its scheduled time.</p>
+
+    <label>Max Cache Entries</label>
+    <input type="number" id="max-cache-entries" min="5" max="200" value="20">
+    <p class="hint">Maximum translation/TTS cache entries (memory only).</p>
+
+    <label style="display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:0; margin-bottom:12px; font-weight:500; color:#e2e8f0">
+        <input type="checkbox" id="persistent-cache" style="width:auto; margin:0" checked>
+        Save transcripts for replay in this extension
+    </label>
+    <p class="hint">Up to 30 videos. Turning this off stops saving. Clearing also disables saving and requests legacy cleanup on open video tabs.</p>
+    <button type="button" id="clear-history">Clear replay history</button>
 
     <script src="popup.js"></script>
 </body>

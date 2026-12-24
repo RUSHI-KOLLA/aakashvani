@@ -12,6 +12,7 @@ duration_seconds, audio_base64). Missing/unsupported language -> 503 with
 checkpoint_missing, matching the TTS error contract.
 """
 import base64
+import logging
 import traceback
 
 from fastapi import APIRouter, HTTPException
@@ -20,6 +21,8 @@ from pydantic import BaseModel, Field
 
 from app.services import piper_models, piper_tts
 
+logger = logging.getLogger("aakashvani.tts_piper")
+
 router = APIRouter(prefix="/api/v1", tags=["TTS - Piper"])
 
 
@@ -27,6 +30,9 @@ class TTSRequest(BaseModel):
     model_config = {"extra": "ignore"}
     text: str = Field(min_length=1, max_length=5000)
     target_lang: str = "te-IN"
+    voice_id: str | None = Field(None, max_length=40)
+    alternate: bool = False
+    target_seconds: float | None = Field(None, gt=0, le=120)
 
 
 class PrepareRequest(BaseModel):
@@ -57,7 +63,17 @@ async def synthesize_speech(req: TTSRequest):
             },
         )
     try:
-        wav_bytes, duration = await piper_tts.synthesize(req.text, lang)
+        if req.voice_id:
+            from app.services import podcast_models
+            if podcast_models.voices().get(lang) != req.voice_id:
+                raise HTTPException(status_code=422, detail="Unsupported or missing voice")
+            wav_bytes, duration = await piper_tts.synthesize(req.text, lang, False, req.target_seconds, req.voice_id)
+        elif req.alternate or req.target_seconds:
+            wav_bytes, duration = await piper_tts.synthesize(req.text, lang, req.alternate, req.target_seconds)
+        else:
+            wav_bytes, duration = await piper_tts.synthesize(req.text, lang)
+    except HTTPException:
+        raise
     except RuntimeError as exc:
         msg = str(exc)
         if msg.startswith("__PIPER_MODEL_MISSING__"):
@@ -77,13 +93,13 @@ async def synthesize_speech(req: TTSRequest):
                 detail={"message": f"Piper voice not loaded: {msg}", "language_checkpoint_not_loaded": lang},
             )
         tb = traceback.format_exc()
-        print(f"[AakashVani:tts/piper] RuntimeError 503 [{lang}]: {msg}\n{tb}", flush=True)
+        logger.error("Piper RuntimeError 503 [%s]: %s\n%s", lang, msg, tb)
         raise HTTPException(status_code=503, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         tb = traceback.format_exc()
-        print(f"[AakashVani:tts/piper] 500 fallback -> 503 [{lang}] text={repr(req.text[:120])}\n{tb}", flush=True)
+        logger.error("Piper synthesis failed [%s]\n%s", lang, tb)
         raise HTTPException(
             status_code=503,
             detail={
@@ -96,6 +112,7 @@ async def synthesize_speech(req: TTSRequest):
         "status": "success",
         "mode": "piper",
         "language_code": lang,
+        "voice_id": req.voice_id or "default",
         "duration_seconds": round(duration, 3),
         "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
     }
@@ -153,8 +170,7 @@ async def synthesize_stream(req: StreamRequest):
                 yield length.to_bytes(4, "little") + pcm16
         except Exception as e:
             # Log error but don't break the stream - client will handle timeout
-            import traceback
-            print(f"[AakashVani:tts/piper/stream] error: {e}\n{traceback.format_exc()}", flush=True)
+            logger.error("Piper stream synthesis failed: %s\n%s", e, traceback.format_exc())
             raise
 
     return StreamingResponse(

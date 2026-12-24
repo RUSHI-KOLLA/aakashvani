@@ -1,5 +1,5 @@
 // B3: Verify the extension's endpoint-selection routing logic.
-// Piper ONNX is the only active TTS backend.
+// Backends: Piper ONNX (local), Sarvam (cloud).
 // Replicates the pure decision in service_worker.js synthesizeSpeech():
 //   isPiper = (backend === 'piper')
 //   path = isPiper ? '/api/v1/tts/piper' : '/api/v1/tts'
@@ -12,6 +12,19 @@ function check(cond, msg) {
 function ttsPath(backend = 'piper') {
   const isPiper = backend === 'piper';
   return isPiper ? '/api/v1/tts/piper' : '/api/v1/tts';
+}
+
+// Mirrors service_worker.js synthesizeSpeech(): Kannada has no Piper voice and
+// is routed to the local Indic Tiny TTS endpoint.
+function ttsPathFor(backend = 'piper', language = 'te-IN') {
+  const isPiper = backend === 'piper';
+  const isIndicTiny = isPiper && language === 'kn-IN';
+  if (isIndicTiny) return '/api/v1/tts/indic';
+  return isPiper ? '/api/v1/tts/piper' : '/api/v1/tts';
+}
+
+function streamPath() {
+  return '/api/v1/tts/piper/stream';
 }
 
 function preparePath(backend = 'piper') {
@@ -42,13 +55,29 @@ const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
 check(sc.includes("const backend = this.settings.ttsBackend || 'piper'"), "sync_controller computes backend = ttsBackend || 'piper'");
 check(sc.includes("this.settings.ttsBackend || 'piper'"), "sync_controller defaults backend to 'piper'");
 check(sc.includes("`${translated}|${lang}|${backend}`"), "sync_controller TTS cache key includes backend/provider");
-check(sc.includes("apiKey: settings.apiKey || ''"), "sync_controller forwards apiKey in TTS_ONLY message");
+check(!sc.includes("apiKey: settings.apiKey || ''"), "sync_controller omits apiKey in TTS_ONLY message");
 const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
-check(sw.includes("const apiKey = msg.apiKey || settings.apiKey || ''"), "service worker derives apiKey from message or storage");
-check(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey)"), "service worker passes resolved apiKey to synthesizeSpeech");
-check(sw.includes("async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '')"), "service worker synthesizeSpeech defaults backend='piper', apiKey=''");
+check(sw.includes("const apiKey = settings.apiKey || ''"), "service worker derives apiKey from storage");
+check(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey, msg.alternate, msg.seconds)"), "service worker passes resolved apiKey to synthesizeSpeech");
+check(sw.includes("async function synthesizeSpeech(text, language, backend = 'piper', apiKey = '', alternate = false, seconds = null, voiceId = null)"), "service worker synthesizeSpeech defaults backend='piper', apiKey=''");
 check(sw.includes("body.sarvam_api_key = apiKey"), "service worker forwards sarvam_api_key in request body for Sarvam backend");
-check(sw.includes("provider: tts.provider"), "service worker forwards provider metadata in TTS response");
+check(sw.includes("tts.provider"), "service worker forwards provider metadata in TTS response");
+
+console.log("--- Kannada routing (local Indic Tiny TTS) ---");
+check(ttsPathFor('piper', 'kn-IN') === '/api/v1/tts/indic', "Kannada (local) -> /api/v1/tts/indic");
+check(ttsPathFor('piper', 'te-IN') === '/api/v1/tts/piper', "Telugu (local) still -> /api/v1/tts/piper");
+check(ttsPathFor('sarvam', 'kn-IN') === '/api/v1/tts', "Kannada (cloud) -> /api/v1/tts");
+check(sw.includes("const isIndicTiny = isPiper && language === 'kn-IN'"), "service worker detects Kannada for Indic Tiny TTS");
+check(sw.includes("'/api/v1/tts/indic'"), "service worker routes Kannada to /api/v1/tts/indic");
+
+console.log("--- Verba backend removed ---");
+const popupHtml = fs.readFileSync(path.join(SRC, 'popup.html'), 'utf8');
+const popupJs = fs.readFileSync(path.join(SRC, 'popup.js'), 'utf8');
+check(!sw.includes("verba"), "service worker has no Verba routing");
+check(!popupHtml.includes('value="verba"'), "popup.html has no Verba engine option");
+check(streamPath() === '/api/v1/tts/piper/stream', "streaming TTS always uses Piper");
+check(sc.includes("this.settings.ttsBackend === 'verba'"), "sync_controller migrates a stale Verba setting to Piper");
+check(popupJs.includes("settings.ttsBackend === 'verba'"), "popup migrates a stale Verba setting to Piper");
 
 console.log("--- Sarvam routing (backend='sarvam') ---");
 check(ttsPath('sarvam') === '/api/v1/tts', "sarvam TTS -> /api/v1/tts");

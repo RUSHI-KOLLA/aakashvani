@@ -1,5 +1,5 @@
 fastapi
-uvicorn[standard]
+uvicorn
 httpx
 pydantic
 python-dotenv
@@ -8,3 +8,4 @@ numpy
 onnxruntime
 piper-tts
 phonemizer
+bhashantar>=0.1.1

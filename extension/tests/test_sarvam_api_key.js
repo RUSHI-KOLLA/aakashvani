@@ -23,36 +23,24 @@ const SRC = path.join(__dirname, '..', 'src', 'popup');
 async function run() {
   section('1. API key persistence via chrome.storage.local');
 
-  // 1a: Default apiKey is empty string
-  {
-    const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
-    assert(sc.includes("'apiKey'"), "sync_controller reads apiKey from chrome.storage.local");
-    assert(sc.includes("this.settings.apiKey = ch.apiKey.newValue"), "sync_controller updates apiKey on storage change");
-  }
-
+  const content = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
+  assert(!content.includes("apiKey"), "content controller never requests API credentials");
   // 1b: popup.js saves apiKey to storage
   {
     const pj = fs.readFileSync(path.join(SRC, 'popup.js'), 'utf8');
-    assert(pj.includes("saveSetting('apiKey', els.apiKey.value)"), "popup saves apiKey on input change");
+    assert(pj.includes("saveSetting('apiKey', els.apiKey.value.trim())"), "popup saves apiKey on change");
+    assert(pj.includes("els.apiKey.addEventListener('input', saveApiKeySoon)"), "popup saves apiKey while typing (debounced)");
     assert(pj.includes("els.apiKey.value = settings.apiKey"), "popup loads saved apiKey into input");
-  }
-
-  section('2. Latest saved key is used after changing');
-
-  {
-    const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
-    // When apiKey changes in storage, onChanged updates this.settings.apiKey
-    assert(sc.includes("if (ch.apiKey)"), "sync_controller handles apiKey storage changes");
-    assert(sc.includes("this.settings.apiKey = ch.apiKey.newValue"), "sync_controller applies new apiKey value");
+    assert(pj.includes("mode === 'cloud'"), "popup warns when cloud mode has no API key");
   }
 
   section('3. Clearing the key prevents it from being sent');
 
   {
     const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
-    // apiKey = msg.apiKey || settings.apiKey || '' — empty string when no key
-    assert(sw.includes("const apiKey = msg.apiKey || settings.apiKey || ''"), "service_worker derives apiKey with empty-string fallback");
-    assert(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey)"), "service_worker passes resolved apiKey");
+    // apiKey = settings.apiKey || '' — empty string when no key
+    assert(sw.includes("const apiKey = settings.apiKey || ''"), "service_worker derives apiKey with empty-string fallback");
+    assert(sw.includes("synthesizeSpeech(msg.text, msg.language, msg.backend, apiKey, msg.alternate, msg.seconds)"), "service_worker passes resolved apiKey");
   }
 
   section('4. Sarvam TTS receives the key through every message/request layer');
@@ -61,11 +49,11 @@ async function run() {
     const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
     // Layer 1: sync_controller → service_worker (TTS_ONLY message includes apiKey)
     const sc = fs.readFileSync(path.join(SRC, 'sync_controller.js'), 'utf8');
-    assert(sc.includes("apiKey: settings.apiKey || ''"), "sync_controller includes apiKey in TTS_ONLY message");
+    assert(!sc.includes("apiKey: settings.apiKey || ''"), "sync_controller omits apiKey in TTS_ONLY message");
 
     // Layer 2: service_worker → backend (sarvam_api_key in request body)
     assert(sw.includes("body.sarvam_api_key = apiKey"), "service_worker adds sarvam_api_key to request body for Sarvam backend");
-    assert(sw.includes("if (!isPiper && apiKey)"), "service_worker only forwards key for Sarvam backend (not Piper)");
+    assert(sw.includes("if (isSarvam && apiKey)"), "service_worker only forwards key for Sarvam backend (not Piper)");
   }
 
   section('5. Piper works without any Sarvam key');
@@ -73,8 +61,10 @@ async function run() {
   {
     const sw = fs.readFileSync(path.join(SRC, 'service_worker.js'), 'utf8');
     assert(sw.includes("const isPiper = backend === 'piper'"), "Piper path checks backend === 'piper'");
-    assert(sw.includes("if (!isPiper && apiKey)"), "Sarvam key only added when NOT Piper");
-    assert(sw.includes("const path = isPiper ? '/api/v1/tts/piper' : '/api/v1/tts'"), "Piper routes to /api/v1/tts/piper without key");
+    assert(sw.includes("if (isSarvam && apiKey)"), "Sarvam key only added for Sarvam backend");
+    assert(sw.includes("'/api/v1/tts/piper'"), "Piper routes to /api/v1/tts/piper without key");
+    assert(sw.includes("'/api/v1/tts/indic'"), "Kannada routes to the local Indic Tiny TTS endpoint without key");
+    assert(!sw.includes("verba"), "service worker has no Verba routing");
   }
 
   section('6. Key is never logged or returned in errors');
@@ -111,7 +101,7 @@ async function run() {
     assert(sc.includes("_createAudio(base64)"), "sync_controller decodes base64 audio via _createAudio");
     assert(sc.includes("new Blob([bytes], { type: 'audio/wav' })"), "sync_controller creates WAV blob for playback");
     assert(sc.includes("new Audio(url)"), "sync_controller creates Audio element for playback");
-    assert(sc.includes("seg.audio.play()"), "sync_controller plays audio via Audio.play()");
+    assert(sc.includes("audio.play().then("), "sync_controller plays audio via Audio.play()");
   }
 
   section('9. Backend uses per-request key even without SARVAM_API_KEY env var');

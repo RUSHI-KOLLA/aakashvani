@@ -10,23 +10,27 @@
 //   - Caption health monitoring and ASR fallback coordination
 //
 // Architecture (all in extension process):
-//   content.js → TranscriptController → SyncController.enqueue() → TTS → TimelineScheduler → playback
+//   content.js → TranscriptController → UtteranceAssembler → SyncController.enqueue() → TTS → TimelineScheduler → playback
 //
 // The TranscriptController maintains:
 //   - committedPrefix: fully committed text ready for TTS
 //   - uncommitted:   text observed but not yet committed (stability window)
 //   - segments:      committed phrases awaiting translation/TTS/playback
 //   - lifecycle:     per-segment state machine with cancel/invalidate support
+//   - utteranceAssembler: joins fragments into complete utterances per speaker
 
 const CONFIG = {
   // Stability: how long a token must survive unchanged before commitment
   MIN_STABILITY_MS: 300,          // min time a token must be unchanged
-  MAX_STABILITY_MS: 2000,         // max wait before forced commitment
+  MAX_STABILITY_MS: 2000,         // soft max wait before forced commitment (with word gate)
   MIN_OBSERVATIONS: 2,            // min consecutive observations of same text
-  // Phrase segmentation
+  // Phrase segmentation / SOV gating
+  MIN_PHRASE_WORDS: 6,            // min words before a fragment without punctuation can commit
   MAX_PHRASE_CHARS: 120,          // max chars per phrase
   MAX_PHRASE_WAIT_MS: 2000,       // max wait before releasing a phrase (>= MAX_STABILITY_MS)
   MIN_PAUSE_CHARS: 40,            // min gap to treat as phrase boundary (chars)
+  // Hard cap: absolute fallback (2× MAX_STABILITY_MS)
+  HARD_CAP_STABILITY_MS: 4000,    // absolute max wait before forced commitment regardless of words
   // Caption health
   STALE_CAPTION_MS: 5000,         // no new caption text → consider stale
   ASR_FALLBACK_MS: 8000,          // no usable caption → trigger ASR fallback
@@ -109,23 +113,40 @@ function _wordPrefixLen(wa, wb) {
   return len;
 }
 
+// Prefix length usable as a strip amount. A single-word match is a
+// coincidence (the committed chain's first word recurs constantly in
+// speech — e.g. a later cue starting "GenZ ..." when the first committed
+// words were "GenZ kids ..."), and stripping it eats a genuinely new word.
+// Windows re-showing committed text match for many words, so requiring
+// >= 2 keeps the dedup behaviour without the false positive.
+function _prefixStripLen(wa, wb) {
+  const len = _wordPrefixLen(wa, wb);
+  return len >= 2 ? len : 0;
+}
+
 // Bug 11 fix: the committed chain accumulates residual commits, so a windowed
-// cue's re-shown prefix can sit anywhere in recent history — not just at the
-// index-0 prefix or the exact chain tail. Find the LONGEST prefix of the new
-// window that appears as a contiguous run in the committed chain, preferring
-// the most recent occurrence (rightmost start) so stale matches don't win.
+// cue's re-shown prefix can sit at the committed chain's head (full re-show of
+// the window) or its tail (sliding-window overlap). A match in an arbitrary
+// MIDDLE position is not proof the words were already spoken (a common phrase
+// like "the government" recurs throughout speech), so only head and tail
+// anchors are honored, and a single-word match never anchors a strip.
 function _recentRunAnchor(committedW, newWords) {
   const maxLen = Math.min(committedW.length, newWords.length);
-  if (maxLen === 0) return 0;
+  if (maxLen < 2) return 0;
   let best = 0;
-  for (let s = committedW.length - 1; s >= 0; s--) {
-    const cap = Math.min(maxLen, committedW.length - s);
-    if (cap <= best) continue;
-    let j = 0;
-    while (j < cap && _normWord(committedW[s + j]) === _normWord(newWords[j])) j++;
-    if (j > best) best = j;
-    if (best === maxLen) break;
+  // Tail anchor: newWords starts with the LAST j words of committedW.
+  for (let j = 2; j <= maxLen; j++) {
+    let ok = true;
+    const off = committedW.length - j;
+    for (let k = 0; k < j; k++) {
+      if (_normWord(committedW[off + k]) !== _normWord(newWords[k])) { ok = false; break; }
+    }
+    if (ok) best = Math.max(best, j);
   }
+  // Head anchor: newWords starts with the FIRST j words of committedW.
+  let h = 0;
+  while (h < maxLen && _normWord(committedW[h]) === _normWord(newWords[h])) h++;
+  if (h >= 2) best = Math.max(best, h);
   return best;
 }
 
@@ -162,7 +183,44 @@ function _commonPrefixLen(a, b) {
 // Caption validation
 // ---------------------------------------------------------------
 
-const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \(auto-generated\)|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
+const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \((?:auto-generated)\)|english auto[-\s]generated|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
+
+// YouTube can render this startup notification as several caption spans.
+// Remove only the notification, including when joined to the first sentence.
+const CAPTION_TRACK_LABEL = /\benglish\s*(?:\([a-z -]+\)\s*)?\(\s*auto[-\s\u2010-\u2015]?generated\s*\)[\s.:,–—-]*/i;
+const PLAIN_TRACK_LABEL = /\benglish\s+auto[-\s]generated\b[\s.:,–—-]*/i;
+const CAPTION_SETTINGS_HINT = /(?:^|\s)click\s*(?:⚙\uFE0F?\s*)?for\s+settings\b[\s.:,–—-]*/i;
+function stripCaptionNotice(value) {
+  let text = (value || '').replace(/[\u200B-\u200D\uFEFF]/g, ' ').trim();
+  // The player renders the settings hint before or after the track label.
+  const hadHint = CAPTION_SETTINGS_HINT.test(text);
+  if (hadHint) text = text.replace(CAPTION_SETTINGS_HINT, ' ').trim();
+
+  const formatted = text.match(CAPTION_TRACK_LABEL);
+  if (formatted) {
+    const before = text.slice(0, formatted.index);
+    const after = text.slice(formatted.index + formatted[0].length);
+    // A formatted label is UI chrome at a line edge or anywhere alongside the
+    // settings hint. A mid-sentence label without the hint can be real speech
+    // ("... English (auto-generated) captions ...") and is preserved.
+    if (hadHint || !before.trim() || !after.trim()) {
+      return (before + ' ' + after).trim();
+    }
+    return text;
+  }
+
+  const plain = text.match(PLAIN_TRACK_LABEL);
+  if (plain) {
+    const before = text.slice(0, plain.index);
+    const after = text.slice(plain.index + plain[0].length);
+    // Plain words can be part of a real sentence; strip them only when the
+    // notification's settings hint accompanied them or nothing else remains.
+    if (hadHint || (!before.trim() && !after.trim())) {
+      return (before + ' ' + after).trim();
+    }
+  }
+  return text;
+}
 
 function isYouTubeUI(text) {
   const t = (text || '').trim();
@@ -177,7 +235,7 @@ function validateCaption(caption) {
   if (!caption) return { ok: false, reason: 'empty' };
   const text = (caption.text || '').trim();
   if (!text) return { ok: false, reason: 'empty' };
-  if (isYouTubeUI(text)) return { ok: false, reason: 'youtube-ui' };
+  if (isYouTubeUI(stripCaptionNotice(text))) return { ok: false, reason: 'youtube-ui' };
   if (!/[\p{L}\p{N}]/u.test(text)) return { ok: false, reason: 'no-speech-chars' };
   return { ok: true };
 }
@@ -242,11 +300,84 @@ class TranscriptController {
     // here, so the same speech is never synthesized twice.
     this._maxCommittedCueTime = null;
 
+    // Generation counter for seek/navigation invalidation
+    this.generation = 0;
+
     // Callbacks (set by SyncController)
     this.onSegmentReady = null;        // (segment) => Promise<void>  translate+TTS
     this.onHealthChange = null;        // (health) => void
     this.onError = null;               // (error) => void
     this.onSpeculativeTranslate = null; // (text, caption) => Promise<{audioBase64, durationSeconds}> — start translate+TTS early on growth
+    this.onTimerCommit = null;         // (segments) => void — fired when the commit timer commits pending text
+    this.onUtteranceReady = null;       // (utterance) => void — fired when UtteranceAssembler commits an utterance
+
+    // UtteranceAssembler for timed fragment joining (Phase 1)
+    // Initialized lazily when UtteranceAssembler is available
+    this.utteranceAssembler = null;
+    this._utteranceAssemblerReady = false;
+
+    // Stability timers only exist inside reconcile(); a caption that goes
+    // quiet while pending would otherwise never commit. The commit timer
+    // guarantees pending text commits by MAX_STABILITY_MS (soft) or
+    // HARD_CAP_STABILITY_MS (absolute) even if no further caption arrives.
+    this._commitTimer = null;
+    this._lastCaption = null;
+
+    // Try to initialize UtteranceAssembler
+    this._maybeInitUtteranceAssembler();
+  }
+
+  _clearCommitTimer() {
+    if (this._commitTimer) {
+      clearTimeout(this._commitTimer);
+      this._commitTimer = null;
+    }
+  }
+
+  _armCommitTimer() {
+    this._clearCommitTimer();
+    if (!this.uncommitted) return;
+    const now = Date.now();
+    const firstSeen = this.uncommittedFirstSeen || now;
+    const maxAt = firstSeen + this.config.MAX_STABILITY_MS;
+    const hardAt = firstSeen + this.config.HARD_CAP_STABILITY_MS;
+    // Before the soft deadline: wake at the soft deadline. After it passed
+    // (e.g. stability criteria not met yet): wake at the hard cap, which
+    // commits unconditionally.
+    const fireAt = now < maxAt ? maxAt : hardAt;
+    const delay = Math.max(0, fireAt - now);
+    this._commitTimer = setTimeout(() => {
+      this._commitTimer = null;
+      const caption = this._lastCaption || { text: this.uncommitted, startTime: null };
+      const segs = this._checkStability(caption);
+      if (segs && segs.length) {
+        if (typeof this.onTimerCommit === 'function') {
+          try { this.onTimerCommit(segs); } catch (e) {
+            console.warn('[AakashVani] onTimerCommit failed:', e);
+          }
+        }
+      } else if (this.uncommitted) {
+        // Word gate not met yet — re-arm toward the hard cap.
+        this._armCommitTimer();
+      }
+    }, delay);
+    if (typeof this._commitTimer.unref === 'function') this._commitTimer.unref();
+  }
+
+  // Initialize UtteranceAssembler when available
+  _maybeInitUtteranceAssembler() {
+    if (this._utteranceAssemblerReady) return;
+    if (typeof UtteranceAssembler !== 'undefined') {
+      this.utteranceAssembler = new UtteranceAssembler();
+      this.utteranceAssembler.onUtteranceReady = (utterance) => {
+        if (this.onUtteranceReady) {
+          try { this.onUtteranceReady(utterance); } catch (e) {
+            console.warn('[AakashVani] onUtteranceReady failed:', e);
+          }
+        }
+      };
+      this._utteranceAssemblerReady = true;
+    }
   }
 
   // ---------------------------------------------------------------
@@ -259,7 +390,11 @@ class TranscriptController {
     const validation = validateCaption(rawCaption);
     if (!validation.ok) {
       this._counters.captionsRejected++;
-      this._log('debug', `caption rejected: ${validation.reason}`, { text: rawCaption.text, source });
+      globalThis.AV_traceSafe?.('transcript.reject', {
+        source, reason: validation.reason,
+        text: (rawCaption && rawCaption.text || '').slice(0, 160),
+      });
+      this._log('debug', `caption rejected: ${validation.reason}`, { source });
       return null;
     }
 
@@ -279,6 +414,7 @@ class TranscriptController {
       untimed: source === 'dom' || startTime == null,
       capturedAt: Date.now(),
       observedAt: Date.now(),
+      delivery: rawCaption.delivery,
       videoIdentity: rawCaption.videoId || null,
     };
 
@@ -311,6 +447,7 @@ class TranscriptController {
   //      previous cue is committed if stable, or discarded if unstable.
   reconcile(caption) {
     if (!caption) return null;
+    this._lastCaption = caption;
 
     const { text, startTime } = caption;
     const newWords = _tokens(text);
@@ -321,7 +458,17 @@ class TranscriptController {
     // Strip both forward matches (index-0 prefix) and sliding-window overlaps
     // (new head matches committed tail) so windowed re-shows of already
     // committed words never re-enter the pending region (Bug 11 fix).
-    const kw = Math.max(_wordPrefixLen(committedW, newWords), _recentRunAnchor(committedW, newWords));
+    // Independent final ASR windows do not carry rolling subtitle prefixes.
+    // The timestamp signature below still rejects a retry of the same window.
+    // A 1-word forward-prefix match only strips for same-cue growth (or
+    // seeded state with no cue-time history). For a genuinely LATER timed
+    // cue it is a coincidence — the committed chain's first word recurs in
+    // new speech ("GenZ slang..." after "GenZ kids...") — and stripping it
+    // silently deletes a spoken word (runtime fixture evidence).
+    const isLaterTimedCue = this._maxCommittedCueTime != null &&
+      caption.startTime != null && caption.startTime > this._maxCommittedCueTime;
+    const kw = caption.source === 'asr' && caption.startTime > this._maxCommittedCueTime
+      ? 0 : Math.max(isLaterTimedCue ? _prefixStripLen(committedW, newWords) : _wordPrefixLen(committedW, newWords), _recentRunAnchor(committedW, newWords));
     const residualWords = newWords.slice(kw);
     const residualText = residualWords.join(' ');
 
@@ -346,17 +493,46 @@ class TranscriptController {
       // New cue arrived: append its residual words to the pending text.
       // This accumulates fragments across sliding-window cues into larger phrases.
       // The stability timer continues (does NOT reset) so phrases can grow.
-      if (this.uncommitted && residualText) {
-        this.uncommitted = this.uncommitted + ' ' + residualText;
-      } else if (residualText) {
-        this.uncommitted = residualText;
+      // Compute the incremental residual: if there's already pending text from the
+      // previous cue (uncommitted not empty), check if this new cue is a continuation
+      // of the same speech (its text starts with all committed words AND there are
+      // committed words). If so, use the original residual (computed against committedPrefix)
+      // which correctly excludes committed words. But the residual may include words
+      // already in uncommitted (from previous observation of this same cue), so strip them.
+      // Otherwise, compute incremental residual against pending text (for genuine
+      // sliding-window cues where new cue overlaps with previous cue's tail).
+      let residualToAppend = residualText;
+      if (this.uncommitted) {
+        // residualWords is already committed-stripped. Strip any pending words
+        // that overlap its head (same-cue growth or a sliding-window re-show)
+        // so neither committed nor pending words are appended twice. A
+        // 1-word head match strips only when it re-shows the ENTIRE pending
+        // text (same-passage growth); a partial 1-word coincidence (pending
+        // "GenZ kids", residual "GenZ slang") must not eat the new word.
+        const pfx = _wordPrefixLen(pendingWords, residualWords);
+        const overlap = Math.max(
+          (pfx >= 2 || (pfx === pendingWords.length && pfx > 0)) ? pfx : 0,
+          _recentRunAnchor(pendingWords, residualWords),
+        );
+        residualToAppend = residualWords.slice(overlap).join(' ');
+      }
+      // Note: a new cue sharing no words with the pending passage is still
+      // APPENDED, not swapped in. YouTube's rolling captions emit consecutive
+      // no-overlap cues for continuous speech (verified against live logs:
+      // "1969," → "a young Christian" → "convert" …), so replacing here would
+      // silently discard spoken words. The commit timer bounds how long an
+      // accumulated passage can linger uncommitted.
+      if (this.uncommitted && residualToAppend) {
+        this.uncommitted = this.uncommitted + ' ' + residualToAppend;
+      } else if (residualToAppend) {
+        this.uncommitted = residualToAppend;
         this.uncommittedFirstSeen = Date.now();
         this.uncommittedObservations = 1;
       }
       // Continue stability timer - do NOT reset uncommittedFirstSeen or observations
       // The timer continues from when the pending text first appeared.
       if (isTextTrack) this.uncommittedCueStart = startTime;
-      this._log('debug', `cue change: appended residual, pending="${this.uncommitted.slice(0,60)}"`);
+
       didCueChangeAppend = true;
     }
 
@@ -416,7 +592,12 @@ class TranscriptController {
     // (new words observed) to pipeline latency. The audio is cached and used
     // when the segment commits. If the text is later retracted/replaced, the
     // cached audio is simply not used.
-    if ((relation === 'growth' || relation === 'same') && this.onSpeculativeTranslate) {
+    // Gate: only speculate if wordCount >= MIN_PHRASE_WORDS OR phraseBoundary exists,
+    // so speculation and commitment agree on what constitutes a "complete enough" phrase.
+    const speculativeWordCount = _tokens(this.uncommitted).length;
+    const speculativePhraseBoundary = this._detectPhraseBoundary(this.uncommitted);
+    if ((relation === 'growth' || relation === 'same') && this.onSpeculativeTranslate &&
+        (speculativeWordCount >= this.config.MIN_PHRASE_WORDS || speculativePhraseBoundary)) {
       this.onSpeculativeTranslate(this.uncommitted, caption);
     }
 
@@ -446,19 +627,24 @@ class TranscriptController {
       this._evictSig();
       const segment = this._createSegment(text, caption, 'genuine-repeat');
       this.committedPrefix = this.committedPrefix ? this.committedPrefix + ' ' + text : text;
-      this.committedWords = _tokens(this.committedPrefix);
+      this.committedWords = _tokens(this.committedPrefix).slice(-2048);
+      this.committedPrefix = this.committedWords.join(" ");
       this._maxCommittedCueTime = caption.startTime;
       this._counters.wordsCommitted += newWords.length;
       this._counters.segmentsCreated++;
       segments.push(segment);
-      this._log('debug', `genuine repeat committed: ${text.slice(0, 40)}`);
+
     }
 
     // Check stability for commitment (normal path)
     const segmentsFromStability = this._checkStability(caption);
     if (segmentsFromStability) segments.push(...segmentsFromStability);
 
-    this._log('debug', `reconcile: relation=${relation}, committed=${this.committedPrefix.slice(0,40)}, pending=${this.uncommitted.slice(0,40)}`);
+
+
+    // Re-arm the commit timer: guarantees commitment even if this caption is
+    // the last one that ever arrives (static text, speech pause).
+    this._armCommitTimer();
 
     return segments.length > 0 ? segments : null;
   }
@@ -500,7 +686,8 @@ class TranscriptController {
     const segment = this._createSegment(pending, caption, reason);
     this.committedPrefix = this.committedPrefix ?
       this.committedPrefix + ' ' + pending : pending;
-    this.committedWords = _tokens(this.committedPrefix);
+    this.committedWords = _tokens(this.committedPrefix).slice(-2048);
+    this.committedPrefix = this.committedWords.join(" ");
     this.uncommitted = '';
     this.uncommittedObservations = 0;
     this.uncommittedFirstSeen = 0;
@@ -518,6 +705,14 @@ class TranscriptController {
     this._counters.segmentsCreated++;
 
     return [segment];
+  }
+
+  // Force-commit pending text (used for caption sources whose text is final,
+  // e.g. replay cues read from the stored timeline — there is nothing to wait
+  // for and no revision can arrive).
+  forceCommit(caption, reason = 'forced') {
+    if (!this.uncommitted) return null;
+    return this._commitPending(caption, reason);
   }
 
   _checkStability(caption) {
@@ -539,16 +734,21 @@ class TranscriptController {
       shouldCommit = true;
       reason = 'phrase-boundary';
     }
-    // Max wait deadline — release best available
-    else if (stableMs >= this.config.MAX_STABILITY_MS) {
+    // Soft max wait deadline — release if enough words accumulated
+    else if (stableMs >= this.config.MAX_STABILITY_MS && wordCount >= this.config.MIN_PHRASE_WORDS) {
       shouldCommit = true;
       reason = 'max-wait';
     }
-    // Min stability + min observations — BUT NOT for short fragments (< 4 words)
-    // without a phrase boundary. Short fragments should accumulate until
-    // phrase boundary or max-wait to avoid fragmented dispatch.
+    // Hard cap — absolute fallback regardless of word count (2× MAX_STABILITY_MS)
+    else if (stableMs >= this.config.HARD_CAP_STABILITY_MS) {
+      shouldCommit = true;
+      reason = 'hard-cap';
+    }
+    // Min stability + min observations + word gate (MIN_PHRASE_WORDS = 6)
+    // Short fragments without punctuation should accumulate until phrase boundary,
+    // soft max-wait with word gate, or hard cap.
     else if (stableMs >= this.config.MIN_STABILITY_MS && obsCount >= this.config.MIN_OBSERVATIONS) {
-      if (wordCount >= 4 || phraseBoundary) {
+      if (wordCount >= this.config.MIN_PHRASE_WORDS || phraseBoundary) {
         shouldCommit = true;
         reason = 'stable';
       }
@@ -570,9 +770,11 @@ class TranscriptController {
       text,
       textLength: text.length,
       source: sourceCaption ? sourceCaption.source : 'unknown',
+      delivery: sourceCaption?.delivery,
       sourceId: sourceCaption ? sourceCaption.id : null,
       startTime: sourceCaption && sourceCaption.startTime != null ? sourceCaption.startTime : null,
       endTime: sourceCaption && sourceCaption.endTime != null ? sourceCaption.endTime : null,
+      fixedStart: sourceCaption ? sourceCaption.fixedStart : undefined,
       duration: sourceCaption && sourceCaption.duration != null ? sourceCaption.duration :
         (sourceCaption && sourceCaption.startTime != null ? 3 : null),
       estimatedStart: sourceCaption && sourceCaption.startTime != null
@@ -624,9 +826,14 @@ class TranscriptController {
   }
 
   _detectPhraseBoundary(text) {
+    const trimmed = text.trim();
+    // Ellipsis = continuation, not a boundary (ASR partial windows end
+    // mid-thought with "..."). The stability/deadline paths still commit
+    // such fragments eventually when no continuation arrives.
+    if (/\.\.\.$/.test(trimmed) || /…$/.test(trimmed)) return false;
     // Punctuation that strongly indicates phrase end
     const endPunct = /[.!?।।…]+$/;
-    if (endPunct.test(text.trim())) return true;
+    if (endPunct.test(trimmed)) return true;
     // Clause boundary
     const clausePunct = /[,;:]$/;
     if (clausePunct.test(text.trim()) && text.length > this.config.MIN_PAUSE_CHARS) return true;
@@ -668,7 +875,7 @@ class TranscriptController {
     return true;
   }
 
-  markQueued(segmentId, audioBase64, durationSeconds, requestId) {
+  markQueued(segmentId, audioBase64, durationSeconds, requestId, videoTime) {
     const seg = this.segments.find(s => s.id === segmentId);
     if (!seg || seg.state !== 'synthesizing') return false;
     if (seg.cancelled) return false;
@@ -680,12 +887,12 @@ class TranscriptController {
     seg.timings.ttsCompletedAt = seg.queuedAt;
     // Calculate buffer lead: how early/late the segment is ready relative to target start
     if (seg.startTime != null) {
-      seg.latency.bufferLeadMs = seg.queuedAt - (seg.startTime * 1000);
+      seg.latency.bufferLeadMs = Number.isFinite(videoTime) ? (seg.startTime - videoTime) * 1000 : null;
     }
     return true;
   }
 
-  markPlaying(segmentId) {
+  markPlaying(segmentId, videoTime) {
     const seg = this.segments.find(s => s.id === segmentId);
     if (!seg || seg.state !== 'queued') return false;
     seg.state = 'playing';
@@ -694,7 +901,7 @@ class TranscriptController {
     seg.timings.playbackStartedAt = seg.playingAt;
     // Calculate scheduled lateness: actual playback start vs target start
     if (seg.startTime != null) {
-      seg.latency.scheduledLatenessMs = seg.playingAt - (seg.startTime * 1000);
+      seg.latency.scheduledLatenessMs = Number.isFinite(videoTime) ? (videoTime - seg.startTime) * 1000 : null;
     }
     return true;
   }
@@ -853,6 +1060,7 @@ class TranscriptController {
   // Reset all state for seek/video navigation. Clears committed prefix,
   // uncommitted text, and all non-playing segments.
   reset() {
+    this._clearCommitTimer();
     this.committedPrefix = '';
     this.committedWords = [];
     this.uncommitted = '';
@@ -860,6 +1068,8 @@ class TranscriptController {
     this.uncommittedFirstSeen = 0;
     this.uncommittedObservations = 0;
     this.uncommittedCueStart = null;
+    // Increment generation for seek/navigation invalidation
+    this.generation = (this.generation || 0) + 1;
     // Cancel all non-playing segments
     for (const seg of this.segments) {
       if (seg.state !== 'playing' && seg.state !== 'completed') {
@@ -874,15 +1084,19 @@ class TranscriptController {
     this._recentSig.clear();
     this._maxCommittedCueTime = null;
     this._captionHealth.staleSince = null;
+    // Reset UtteranceAssembler
+    if (this.utteranceAssembler) {
+      this.utteranceAssembler.setGeneration(this.generation);
+    }
     this._notifyHealthChange();
   }
 }
 
 // YouTube includes non-speech annotations such as [Music], (applause), and
 // musical-note glyphs in caption text. Strip them so TTS never speaks them.
-const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^\]]*\]|\([^)]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^)]*\)/gi;
+const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^\]]*\]|\([^)]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^)]*\)/gi;
 function cleanCaptionText(text) {
-  return (text || '')
+  return stripCaptionNotice(text)
     .replace(NON_SPEECH_ANNOTATION, ' ')
     .replace(/[♪♫♬♩]+/g, ' ')
     .replace(/[\u200B-\u200D\uFEFF]/g, ' ')
@@ -898,6 +1112,7 @@ if (typeof window !== 'undefined') {
   window.AV_CONFIG = CONFIG;
   window.AV_validateCaption = validateCaption;
   window.AV_wordDiff = wordDiff;
+  window.AV_stripCaptionNotice = stripCaptionNotice;
   window.AV_cleanCaptionText = cleanCaptionText;
 }
 

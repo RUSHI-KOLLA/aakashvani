@@ -9,11 +9,25 @@
   const controller = window.__aakashvani;
   if (!controller) { console.warn('[AakashVani] sync controller missing'); return; }
 
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type === 'GET_METRICS_REPORT') {
+      try {
+        sendResponse(controller.getMetricsReport?.() || { error: 'metrics unavailable' });
+      } catch (e) {
+        sendResponse({ error: String(e.message || e) });
+      }
+      return false;
+    }
     if (msg.type === 'EDGE_UNAVAILABLE' || msg.type === 'AUTH_ERROR') {
       controller.showBanner?.(msg.error || 'AakashVani: translation unavailable — check popup Mode/API key');
     }
   });
+
+  function activeVideo() {
+    return document.querySelector('ytd-reel-video-renderer[is-active] video') ||
+      document.querySelector('#movie_player video.html5-main-video') ||
+      document.querySelector('video');
+  }
 
   const CAPTION_STABILITY_MS = 300;
   const DEFAULT_CAPTION_DURATION = 3;
@@ -35,8 +49,9 @@
 
   // YouTube includes non-speech annotations such as [Music], (applause), and
   // musical-note glyphs in caption text. Strip them so TTS never speaks them.
-  const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^\]]*\]|\([^)]*(?:music|applause|laughter|inaudible|silence|sound effect|foreign|speaking foreign language)[^)]*\)/gi;
+  const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^\]]*\]|\([^)]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^)]*\)/gi;
   function cleanCaptionText(text) {
+    if (window.AV_cleanCaptionText) return window.AV_cleanCaptionText(text);
     return collapseWhitespace(
       (text || '')
         .replace(NON_SPEECH_ANNOTATION, ' ')
@@ -44,26 +59,16 @@
     );
   }
 
-  // YouTube UI strings that should never be spoken (expanded from transcript_controller)
-  const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \(auto-generated\)|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
-  // Also detect UI strings embedded in longer text - check for substrings
-  const YOUTUBE_UI_SUBSTRINGS = [
-    'subtitles', 'caption', 'cc', 'auto-generated', 'english (auto-generated)',
-    'click for settings', 'settings', 'audio', 'quality', 'speed', 'theater',
-    'full screen', 'exit full screen', 'show transcript', 'hide transcript',
-    'autoplay', 'shuffle', 'like', 'dislike', 'share', 'save', 'download',
-    'about', 'press', 'question mark to access'
-  ];
+  // YouTube UI strings that should never be spoken. Anchored match only:
+  // the whole caption must BE a UI label. Substring matching was removed —
+  // it rejected ordinary speech containing "like", "about", "share", "cc",
+  // "audio", "press", etc., silently deleting real dialogue from the dub.
+  const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \((?:auto-generated)\)|english auto[-\s]generated|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
 
   function isYouTubeUI(text) {
     const t = (text || '').trim();
     if (!t) return true;
     if (YOUTUBE_UI_STRINGS.test(t)) return true;
-    // Check for UI substrings embedded in longer text (case-insensitive)
-    const lower = t.toLowerCase();
-    for (const ui of YOUTUBE_UI_SUBSTRINGS) {
-      if (lower.includes(ui.toLowerCase())) return true;
-    }
     // Must contain at least one letter or digit
     if (!/[\p{L}\p{N}]/u.test(t)) return true;
     return false;
@@ -133,17 +138,44 @@
     };
   }
 
+  // Reused players may retain the previous video's DOM and TextTrack cues.
+  // Quarantine by object identity so a new caption can repeat the same words.
+  const retained = new WeakMap();
+  function snapshotPlayer() {
+    for (const node of document.querySelectorAll('.ytp-caption-segment, .ytp-caption-window-container .caption-visual-line')) {
+      retained.set(node, node.textContent);
+    }
+    for (const track of activeVideo()?.textTracks || []) {
+      for (const cue of Array.from(track.activeCues || [])) retained.set(cue, cue.text);
+    }
+  }
+  function fresh(node, text) {
+    if (retained.has(node) && retained.get(node) === text) return false;
+    retained.delete(node);
+    return true;
+  }
+
   function readCaptionFromTextTrack() {
     try {
-      const v = document.querySelector('video');
+      const v = activeVideo();
       if (!v || !v.textTracks) return null;
       let idx = 0;
       for (const tr of v.textTracks) {
         if (tr.mode === 'showing' && tr.activeCues && tr.activeCues.length) {
           const source = idx === 0 ? 'texttrack' : `texttrack-${idx}`;
           const cues = Array.from(tr.activeCues)
+            .filter(cue => fresh(cue, cue.text))
             .map((cue) => makeCaption(cue, source))
-            .filter((caption) => isSpokenCaption(caption.text));
+            .filter((caption) => {
+              if (/auto[-\s]?generated|click\s+for\s+settings/i.test(caption.text || '')) {
+                globalThis.AV_traceSafe?.('caption.notice', {
+                  source, raw: (caption.text || '').slice(0, 200),
+                  clean: cleanCaptionText(caption.text || '').slice(0, 200),
+                  spoken: isSpokenCaption(caption.text),
+                });
+              }
+              return isSpokenCaption(caption.text);
+            });
           if (cues.length) return cues;
         }
         idx++;
@@ -153,21 +185,39 @@
   }
 
   function readCaptionFromDOM() {
-    const v = document.querySelector('video');
-    const segs = document.querySelectorAll('.ytp-caption-segment');
+    const v = activeVideo();
+    const player = v?.closest?.('.html5-video-player') || document;
+    const segs = player.querySelectorAll('.ytp-caption-segment');
     if (segs.length) {
       const parts = [];
       for (const seg of Array.from(segs)) {
+        if (seg.closest?.('.ytp-settings-menu, .ytp-tooltip, .ytp-popup, .ytp-bezel')) continue;
+        if (!fresh(seg, seg.textContent)) continue;
         const part = (seg.textContent || '').trim();
         // YouTube can briefly render the same line twice during a re-render.
         if (part && !parts.includes(part)) parts.push(part);
       }
-      const text = cleanCaptionText(parts.join(' '));
+      const raw = parts.join(' ');
+      const text = cleanCaptionText(raw);
+      if (/auto[-\s]?generated|click\s+for\s+settings/i.test(raw)) {
+        globalThis.AV_traceSafe?.('caption.notice', {
+          source: 'dom', raw: raw.slice(0, 200), clean: text.slice(0, 200),
+          spoken: isSpokenCaption(text),
+        });
+      }
       if (isSpokenCaption(text)) return [makeUntimedCaption(text, 'dom', v ? v.currentTime : null)];
     }
-    const win = document.querySelector('.ytp-caption-window-container .caption-visual-line');
-    if (win) {
-      const text = cleanCaptionText(win.textContent || '');
+    if (segs.length) return null;
+    const win = player.querySelector('.ytp-caption-window-container .caption-visual-line');
+    if (win && fresh(win, win.textContent)) {
+      const raw = win.textContent || '';
+      const text = cleanCaptionText(raw);
+      if (/auto[-\s]?generated|click\s+for\s+settings/i.test(raw)) {
+        globalThis.AV_traceSafe?.('caption.notice', {
+          source: 'dom-line', raw: raw.slice(0, 200), clean: text.slice(0, 200),
+          spoken: isSpokenCaption(text),
+        });
+      }
       if (isSpokenCaption(text)) return [makeUntimedCaption(text, 'dom', v ? v.currentTime : null)];
     }
     return null;
@@ -285,7 +335,7 @@
   const _recentIds = new Set();
 
   function getVideoTime() {
-    const v = document.querySelector('video');
+    const v = activeVideo();
     return v && Number.isFinite(v.currentTime) ? v.currentTime : Date.now() / 1000;
   }
 
@@ -330,6 +380,7 @@
     const relation = state.pendingRelation;
 
     if (!text || !isSpokenCaption(text)) {
+      globalThis.AV_traceSafe?.('caption.rejected', { source: state.source, text: (text || '').slice(0, 160) });
       state.pendingText = '';
       state.pendingRelation = '';
       state.pendingStart = null;
@@ -353,6 +404,17 @@
 
     // The full display text at dispatch time is the reference for the next
     // diff. This prevents re-speaking the overlapping tail of a sliding window.
+    //NOTE: assigned AFTER the duplicate early-return below so a dispatch that
+    //gets dropped as a duplicate does not become the reference for later diffs.
+    if (_recentIds.has(id)) {
+      globalThis.AV_traceSafe?.('caption.duplicate', { source: state.source, id, text: text.slice(0, 160) });
+      state.pendingText = '';
+      state.pendingRelation = '';
+      state.pendingStart = null;
+      state.pendingEnd = null;
+      clearStateTimer(state);
+      return;
+    }
     _lastDispatchedDisplay = state.displayText || text;
     state.lastSpokenDisplay = _lastDispatchedDisplay;
     state.pendingText = '';
@@ -361,7 +423,6 @@
     state.pendingEnd = null;
     clearStateTimer(state);
 
-    if (_recentIds.has(id)) return;
     rememberId(id);
     state.lastDispatchedId = id;
 
@@ -378,15 +439,16 @@
     // Phase 2: Route through revision-aware transcript pipeline (stability,
     // reconciliation, phrase segmentation). Falls back to direct enqueue if
     // the transcript controller is not available.
+    globalThis.AV_traceSafe?.('caption.dispatch', {
+      source: state.source, id, relation, text: text.slice(0, 160),
+      start: startTime, end: endTime,
+    });
     if (controller.ingestCaption) {
       controller.ingestCaption(caption);
     } else {
       controller.enqueue(caption);
     }
-    console.log(
-      `[AakashVani] dispatch → ${JSON.stringify(text).slice(0, 160)} ` +
-      `id=${caption.id} (${reason})`
-    );
+
   }
 
   function scheduleDispatch(state) {
@@ -474,6 +536,11 @@
   }
 
   function processCaptions(captions) {
+    // When a recorded cue timeline exists for this video, IT drives the dub
+    // (exact scheduling); DOM caption observations would only double-count.
+    if (controller && typeof controller.timelineOwnsCaptions === 'function' && controller.timelineOwnsCaptions()) {
+      return;
+    }
     const now = Date.now();
     const source = captions[0].source;
 
@@ -529,7 +596,10 @@
     }
   }
 
+  let navigating = false;
   function onCaptionObserved() {
+    if (controller._settingsReady === false || controller.settings?.mode === 'off' || controller._inAd) return;
+    if (navigating || (controller.video && controller.video !== activeVideo())) return;
     const captions = readCaption();
     if (!captions || !captions.length) return;
     processCaptions(captions);
@@ -551,8 +621,24 @@
     } catch (_) {}
   }
 
+  let adObserver;
   function observeCaptions() {
-    const player = document.querySelector('.html5-video-player') || document.body;
+    const player = activeVideo()?.closest?.('.html5-video-player') || document.querySelector('.html5-video-player') || document.body;
+    adObserver?.disconnect();
+    const checkAd = () => {
+      const active = !!player.classList?.contains('ad-showing');
+      if (!!controller._inAd === active) return;
+      controller._inAd = active;
+      resetCaptionState(false);
+      if (active) controller.flush();
+      else {
+        snapshotPlayer();
+        controller._startSpeech?.();
+      }
+    };
+    checkAd();
+    adObserver = new MutationObserver(checkAd);
+    adObserver.observe(player, {attributes:true, attributeFilter:['class']});
     if (observer) observer.disconnect();
     observer = new MutationObserver(onCaptionObserved);
     // characterData is needed because YouTube sometimes updates a text node in
@@ -570,7 +656,7 @@
     }
 
     try {
-      const v = document.querySelector('video');
+      const v = activeVideo();
       if (v && v.textTracks) {
         for (const tr of v.textTracks) attachTrackListener(tr);
         // YouTube may create its TextTrack after this script starts.
@@ -593,10 +679,11 @@
       try { old.video.removeEventListener('pause', old.pause); } catch (_) {}
       try { old.video.removeEventListener('play', old.play); } catch (_) {}
       try { old.video.removeEventListener('timeupdate', old.timeupdate); } catch (_) {}
+      try { old.video.removeEventListener('ratechange', old.ratechange); } catch (_) {}
       _videoRefs = null;
     }
 
-    const v = document.querySelector('video');
+    const v = activeVideo();
     if (!v) return;
 
     controller.attach(v);
@@ -605,6 +692,7 @@
     let _lastSeekTime = v.currentTime;
 
     const timeupdateHandler = () => {
+      controller.checkSpeechFallback?.();
       // Do not update during an in-progress seek; the seeked handler needs the
       // pre-seek time to measure the jump.
       if (!v.seeking) _lastSeekTime = v.currentTime;
@@ -612,30 +700,84 @@
 
     const seekedHandler = () => {
       const delta = Math.abs(v.currentTime - _lastSeekTime);
+      const seekDirection = v.currentTime > _lastSeekTime ? 'forward' : 'backward';
+      const seekDistance = Math.abs(v.currentTime - _lastSeekTime);
+      const seekFrom = _lastSeekTime;
+      const seekTo = v.currentTime;
       _lastSeekTime = v.currentTime;
 
-      if (delta < 0.5) {
+      if (delta < 0.5 && !controller._buffer) {
         console.log(`[AakashVani] micro-seek (${delta.toFixed(2)}s) — skipping flush`);
         return;
       }
       console.log(`[AakashVani] seek detected (${delta.toFixed(2)}s) — flushing`);
       resetCaptionState(false);
-      controller.flush();
+      // Preserve cache for backward seeks within 30s (short rewinds)
+      const preserveCache = seekDirection === 'backward' && seekDistance <= 30;
+      // Record the seek BEFORE flushing so the scheduler sees the current
+      // direction/distance when deciding whether to preserve the cache window.
+      controller.recordSeek?.({ direction: seekDirection, distance: seekDistance, from: seekFrom, to: seekTo });
+      controller.flush(preserveCache);
+      controller._startSpeech?.();
     };
-    const pauseHandler = () => controller.pauseDubbed?.();
-    const playHandler = () => controller.resumeDubbed?.();
+    const pauseHandler = () => {
+      if (controller._buffer && v.ended) return;
+      if (controller._buffer) controller._buffer.pause();
+      else controller.pauseDubbed?.();
+    };
+    const playHandler = () => {
+      controller._buffer?.resume();
+      controller.resumeDubbed?.();
+    };
+    const rateChangeHandler = () => controller.handleRateChange?.(v.playbackRate);
 
     v.addEventListener('seeked', seekedHandler);
     v.addEventListener('pause', pauseHandler);
     v.addEventListener('play', playHandler);
     v.addEventListener('timeupdate', timeupdateHandler);
+    v.addEventListener('ratechange', rateChangeHandler);
 
-    _videoRefs = { video: v, seeked: seekedHandler, pause: pauseHandler, play: playHandler, timeupdate: timeupdateHandler };
+    _videoRefs = { video: v, seeked: seekedHandler, pause: pauseHandler, play: playHandler, timeupdate: timeupdateHandler, ratechange: rateChangeHandler };
   }
 
-  document.addEventListener('yt-navigate-finish', () => {
+  document.addEventListener('ended', e => {
+    if (e.target !== controller.video || navigating) return;
+    if (!controller._buffer) controller.scheduler?.duck?.(false);
+    controller._speaker?.finishWindow();
+    controller._capture?.finishWindow();
+    controller.transcriptController?.utteranceAssembler?.flushAll();
+  },true);
+
+  for (const event of ['volumechange', 'waiting', 'playing']) {
+    document.addEventListener(event, e => {
+      if (e.target !== controller.video || navigating) return;
+      if (controller._buffer) {
+        if (event === 'volumechange') controller._buffer.volumeChanged();
+        if (event === 'waiting') controller._buffer.pause();
+        if (event === 'playing') controller._buffer.resume();
+        return;
+      }
+      if (event === 'volumechange') controller.scheduler?.syncVolume?.();
+      if (event === 'waiting') { controller.scheduler.buffering = true; controller.pauseDubbed(); }
+      if (event === 'playing') { controller.scheduler.buffering = false; controller.resumeDubbed(); }
+    }, true);
+  }
+
+  document.addEventListener('yt-navigate-start', () => {
+    snapshotPlayer();
+    navigating = true;
     resetCaptionState(false);
-    controller.flush();
+    controller.beginNavigation?.();
+  });
+
+  document.addEventListener('yt-navigate-finish', () => {
+    if (!navigating && controller._currentVideo?.() === false) {
+      snapshotPlayer();
+      controller.beginNavigation?.();
+    }
+    navigating = false;
+    resetCaptionState(false);
+    if (!controller.beginNavigation) controller.flush();
     bindVideo();
     observeCaptions();
   });
@@ -643,20 +785,40 @@
   bindVideo();
   observeCaptions();
 
+  controller._initPromise?.then(onCaptionObserved);
+
+  // The player can mount after navigation finishes, or be replaced on Shorts.
+  document.addEventListener('loadedmetadata', event => {
+    if (navigating || event.target !== activeVideo()) return;
+    if (event.target === _videoRefs?.video && controller._currentVideo?.()) return;
+    resetCaptionState(false);
+    controller.beginNavigation?.();
+    bindVideo();
+    observeCaptions();
+  }, true);
+
   // Cleanup on page unload/refresh to clear timers and prevent leaks
   window.addEventListener('pagehide', () => {
+    controller._closeBuffer?.();
+    controller.scheduler?.duck?.(false);
+    controller._speaker?.stop();
+    controller._speaker = null;
+    controller._deactivateAsr?.('pagehide');
     resetCaptionState(false);
+    try { controller.persistTimeline?.(); } catch (_) {}
     console.log('[AakashVani] pagehide — caption state reset');
   });
   window.addEventListener('beforeunload', () => {
     resetCaptionState(false);
+    try { controller.persistTimeline?.(); } catch (_) {}
   });
 
   console.log('[AakashVani] caption observer active (stable timers, delta dispatch, DOM fallback)');
 
   // Register this tab as the YouTube tab for TTS streaming
+  // The service worker will extract tabId from sender.tab.id
   try {
-    chrome.runtime.sendMessage({ type: 'REGISTER_YOUTUBE_TAB', tabId: tabId }, (response) => {
+    chrome.runtime.sendMessage({ type: 'REGISTER_YOUTUBE_TAB' }, (response) => {
       if (chrome.runtime.lastError) {
         console.warn('[AakashVani] Failed to register YouTube tab:', chrome.runtime.lastError.message);
       }

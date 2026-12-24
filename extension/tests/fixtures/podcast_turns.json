@@ -1,0 +1,157 @@
+[
+  {
+    "speakerId": "A",
+    "fragments": [
+      "Welcome back to the show everyone."
+    ],
+    "check": "Casual greeting with inclusive address"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "Thanks for having me again."
+    ],
+    "check": "Polite acknowledgment of return invitation"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "Did you catch the game last night,",
+      "the one with the dramatic finish?"
+    ],
+    "check": "Compound question with elaboration fragment"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "Right."
+    ],
+    "check": "Prior question followed by Right. then factual statement"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "The team from Delhi",
+      "they pulled off a stunning comeback."
+    ],
+    "check": "Proper noun team name with dramatic verb phrase"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "No kidding, that last over",
+      "was something else entirely."
+    ],
+    "check": "Idiomatic disbelief + emphasis on exceptional event"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "Speaking of comebacks",
+      "the market bounced back yesterday."
+    ],
+    "check": "Transition phrase + financial factual claim"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "Not really, the rally faded",
+      "by afternoon trading."
+    ],
+    "check": "Negation of prior claim with temporal qualification"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "The finance minister said",
+      "inflation will ease next quarter."
+    ],
+    "check": "Attributed future prediction with official source"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "We have heard that before,",
+      "haven't we?"
+    ],
+    "check": "Skeptical callback to repeated promises with tag question"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "True, but this time",
+      "the monsoon forecast looks solid."
+    ],
+    "check": "Concession + conditional support with domain-specific basis"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "Good rains mean lower food prices."
+    ],
+    "check": "Prior agreement followed by causal economic reasoning"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "The price did not rise",
+      "by 15 percent in June."
+    ],
+    "check": "Preserve the negation, month and 15 percent"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "Unless global oil spikes again",
+      "which nobody can rule out."
+    ],
+    "check": "Conditional risk with epistemic hedge"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "Fair point, still",
+      "the budget gave rural spending a boost."
+    ],
+    "check": "Concession + countervailing fiscal fact"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "That should trickle down",
+      "to tractor sales by Diwali."
+    ],
+    "check": "Predictive trickle-down with cultural timing marker"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "Which way should we turn",
+      "at the next intersection?"
+    ],
+    "check": "Direction question"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "Right."
+    ],
+    "check": "Direction, not agreement"
+  },
+  {
+    "speakerId": "A",
+    "fragments": [
+      "We must reach the station",
+      "by 9:30 on Monday."
+    ],
+    "check": "Keep the time and day"
+  },
+  {
+    "speakerId": "B",
+    "fragments": [
+      "No, the train leaves",
+      "at 10:15."
+    ],
+    "check": "Correction and time"
+  }
+]

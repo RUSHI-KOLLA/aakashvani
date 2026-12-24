@@ -21,6 +21,7 @@ const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..');
 const SYNC_SRC = fs.readFileSync(path.join(ROOT, 'src/popup/sync_controller.js'), 'utf8');
+const PERSISTENT_CACHE_SRC = fs.readFileSync(path.join(ROOT, 'src/popup/persistent_cache.js'), 'utf8');
 
 let _pass = 0;
 let _fail = 0;
@@ -167,7 +168,9 @@ section('1. TranscriptController word continuity (no silent word loss)');
 section('2. Replacing captions preserve committed words');
 {
   const tc = new TranscriptController({
-    config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 300, MIN_OBSERVATIONS: 1 },
+    // HARD_CAP is lowered so short fragments (below MIN_PHRASE_WORDS) still
+    // commit within the test's simulated stability window.
+    config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 300, MIN_OBSERVATIONS: 1, HARD_CAP_STABILITY_MS: 50 },
   });
   // Commit "The focus is now going"
   tc.uncommitted = 'The focus is now going';
@@ -198,7 +201,8 @@ section('3. Overlapping captions produce no duplicated words');
 
 {
   const tc = new TranscriptController({
-    config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 300, MIN_OBSERVATIONS: 1 },
+    // HARD_CAP is lowered so the short pending fragment commits in-test.
+    config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 300, MIN_OBSERVATIONS: 1, HARD_CAP_STABILITY_MS: 50 },
   });
   // Sliding window: "A tax cut" -> "tax cut is likely"
   tc.committedPrefix = 'A tax cut';
@@ -273,9 +277,12 @@ section('5. Scheduler: ordering, unique IDs, monotonic sequence, no double-play'
     'segments stored in chronological targetStart order');
 
   // The earliest targetStart segment is the one the scheduler will play first.
-  video.currentTime = 10.3;
+  // targetStart for seg-a is max(readyTime=10.5, captionTime=9.7) = 10.5; the
+  // tick gate is targetStart itself (AUDIO_LEAD is already inside targetStart,
+  // subtracting it again would play segments early after seeks).
+  video.currentTime = 10.6;
   sched.tick();
-  assertEq(sched.segments[0].state, 'playing', 'earliest targetStart segment plays first');
+  assertEq(sched.segments[0].state, 'playing', 'earliest targetStart segment plays first at/after its targetStart');
 
   // No segment is queued for playback twice: log contains at most one 'played' per id.
   const playCounts = {};
@@ -292,27 +299,28 @@ section('5. Scheduler: ordering, unique IDs, monotonic sequence, no double-play'
 // ---------------------------------------------------------------
 // SECTION 6: Late segment recovery (reschedule, not silent drop)
 // ================================================================
-section('6. Late segment recovery: drop instead of silent drop');
+section('6. Late segment recovery: ready-time scheduling prevents gaps');
 {
   const sandbox = makeSyncSandbox({ fakeClock: true });
   const controller = sandbox.controller;
   const sched = controller.scheduler;
   const video = sandbox.video;
 
-  // A segment whose target time is in the past but within the catch-up bound:
-  // targetStart=5, video at 10 → lateBy=5.3s (>3s threshold → treated late)
-  // catchUpDelay=5s (<8s max → with 'drop' policy, it's discarded).
+  // With ready-time scheduling (READY_LEAD=0.5s), segments are scheduled when ready,
+  // not at their original caption time. This prevents the 2-8s lateness that caused gaps.
+  // A segment with caption startTime=5 added when video is at 10 gets scheduled for
+  // now + READY_LEAD = 10.5s, plays at 10.2s (with AUDIO_LEAD=0.3s). It is NOT late.
   video.currentTime = 10;
   sched.addSegment({ id: 'late-seg', text: 'This arrived late', startTime: 5, endTime: 8 }, audio);
   sched.tick();
 
-  // With LATE_POLICY='drop', it should be discarded (not rescheduled).
+  // With ready-time scheduling, segment is in 'ready' state, waiting to play at 10.2s.
+  // It is NOT discarded (no gap). This is the continuous playback behavior.
   const seg = sched.segments.find(s => s.id === 'late-seg');
-  assert(seg.state === 'discarded', `late segment discarded (state=${seg.state})`);
-  assert(sched._segmentMetrics.segmentsDiscarded >= 1, 'discard counter incremented');
-  assert(sched._segmentMetrics.segmentsRescheduled === 0, 'no reschedule with drop policy');
+  assert(seg.state === 'ready', `segment ready to play, not discarded (state=${seg.state})`);
+  assert(sched._segmentMetrics.segmentsDiscarded === 0, 'no discard with ready-time scheduling');
   sandbox.stop();
-  console.log('   late segment discarded via drop policy');
+  console.log('   segment ready for continuous playback (no gap)');
 }
 
 // ---------------------------------------------------------------
@@ -398,24 +406,51 @@ section('9. Delayed translation/TTS responses do not corrupt later segments');
 // SECTION 10: Bounded recovery delay (no unbounded catch-up)
 // ================================================================
 section('10. Recovery delay is bounded (catch-up capped)');
-
 {
   const sandbox = makeSyncSandbox({ fakeClock: true });
   const controller = sandbox.controller;
   const sched = controller.scheduler;
   const video = sandbox.video;
 
+  // With ready-time scheduling, even a segment with caption startTime=1 added at video time 100
+  // gets scheduled for now + READY_LEAD = 100.5s. The catch-up delay is bounded by READY_LEAD,
+  // not by the original caption time. MAX_RESCHEDULE_DELAY still bounds reschedule policy.
   video.currentTime = 100;
-  // Segment very far in the past -> catch-up delay exceeds MAX_RESCHEDULE_DELAY.
   sched.addSegment({ id: 'very-late', text: 'Very late segment', startTime: 1, endTime: 4 }, audio);
   sched.tick();
 
   const seg = sched.segments.find(s => s.id === 'very-late');
-  // Should be discarded because catch-up would be unbounded (>8s).
-  assert(seg.state === 'discarded', `very-late segment discarded when catch-up too long (state=${seg.state})`);
-  assert(sched._segmentMetrics.segmentsDiscarded >= 1, 'bounded-recovery discard recorded');
+  // With ready-time scheduling, segment is ready to play shortly, not discarded.
+  assert(seg.state === 'ready', `segment ready, not discarded (state=${seg.state})`);
+  assert(sched._segmentMetrics.segmentsDiscarded === 0, 'no discard with ready-time scheduling');
   sandbox.stop();
-  console.log('   catch-up delay bounded; extreme lateness discarded');
+  console.log('   catch-up bounded by ready-time scheduling; no gap');
+}
+
+// ---------------------------------------------------------------
+// SECTION 11: A late segment that can be queued promptly is rescheduled,
+// not dropped just because the pipeline fell behind its original time.
+// ---------------------------------------------------------------
+section('11. Late segment reschedules when the queue is shallow');
+{
+  const sandbox = makeSyncSandbox({ fakeClock: true });
+  const controller = sandbox.controller;
+  const sched = controller.scheduler;
+  const video = sandbox.video;
+
+  // Segment scheduled for ~118.5s, but the pipeline does not tick until 127.2s.
+  video.currentTime = 118;
+  sched.addSegment({ id: 'late-seg', text: 'with AI through voice commands.', startTime: 118, endTime: 121 }, audio);
+  video.currentTime = 127.2;
+  sched.tick();
+
+  const seg = sched.segments.find(s => s.id === 'late-seg');
+  assert(seg.state === 'playing' || seg.state === 'ready',
+    `late segment rescheduled, not discarded (state=${seg.state})`);
+  assert(seg.targetStart >= 127.2, `targetStart moved to now (${seg.targetStart})`);
+  assertEq(sched._segmentMetrics.segmentsDiscarded, 0, 'no discard when the queue is shallow');
+  sandbox.stop();
+  console.log('   late segment queued for continuous playback (no drop)');
 }
 
 // ---------------------------------------------------------------
@@ -502,6 +537,10 @@ function makeSyncSandbox(options = {}) {
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  
+  // Load PersistentCache into sandbox (needed by SyncController constructor)
+  vm.runInContext(PERSISTENT_CACHE_SRC, sandbox, { filename: 'persistent_cache.js' });
+  
   vm.runInContext(SYNC_SRC, sandbox, { filename: 'sync_controller.js' });
   const controller = sandbox.window.__aakashvani;
   controller.attach(video);

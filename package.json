@@ -6,7 +6,13 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "set -e; for f in extension/tests/test_*.js extension/tests/test_*.cjs; do case \"$f\" in *test_browser_e2e.js) continue;; esac; echo \"== $f\"; node \"$f\"; done",
+    "test:e2e": "node extension/tests/test_browser_e2e.js",
+    "test:all": "npm test && npm run test:switch && npm run test:controls && npm run test:buffer && npm run test:podcast && npm run test:e2e",
+    "test:switch": "node extension/tests/e2e/video_switch.cjs",
+    "test:controls": "node extension/tests/e2e/controls.cjs",
+    "test:buffer": "node extension/tests/e2e/buffer.cjs",
+    "test:podcast": "node extension/tests/e2e/podcast_captions.cjs"
   },
   "keywords": [],
   "author": "",
@@ -14,5 +20,6 @@
   "description": "",
   "dependencies": {
     "playwright": "^1.64.1"
-  }
+  },
+  "private": true
 }

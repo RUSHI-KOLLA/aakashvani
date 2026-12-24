@@ -104,7 +104,9 @@ async function run() {
   section('BUG 4: TranscriptController reset on seek/video navigation');
   {
     const tc = new TranscriptController({
-      config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 5000, MIN_OBSERVATIONS: 1 },
+      // HARD_CAP is lowered so the short fragment commits in-test despite the
+      // MIN_PHRASE_WORDS gate.
+      config: { MIN_STABILITY_MS: 50, MAX_STABILITY_MS: 5000, MIN_OBSERVATIONS: 1, HARD_CAP_STABILITY_MS: 50 },
     });
 
     // Simulate having committed text before seek
