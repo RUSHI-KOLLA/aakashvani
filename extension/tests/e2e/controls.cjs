@@ -37,6 +37,19 @@ const evaluate=async fn=>sw.evaluate(async source=>{
       await a.persistTimeline();
       return {mode:a.settings.mode,cache:a.settings.persistentCache,cacheWindow:a.scheduler.cacheWindowS,max:a._cacheMax,synthesis:!!ret};
     }
+    if(kind==='notice'){
+      const seen=[];
+      const ingest=a.ingestCaption;
+      a.ingestCaption=cap=>seen.push(cap.text);
+      const cap=document.getElementById('cap');
+      cap.innerHTML='<span>English (auto-generated)</span><span>Click ⚙ for settings</span>';
+      await new Promise(r=>setTimeout(r,500));
+      cap.textContent='English (auto-generated) Click for settings The meeting starts now.';
+      await new Promise(r=>setTimeout(r,500));
+      cap.textContent='';
+      a.ingestCaption=ingest;
+      return seen;
+    }
     if(kind==='transition'){
       const d=document;
       a._warmPipeline=()=>{};
@@ -70,9 +83,15 @@ const evaluate=async fn=>sw.evaluate(async source=>{
       const seg=s._makeSegment({id:'last',startTime:12.3,endTime:13.3,source:'timeline',text:'The last sentence.'},'AAAA',1);
       s.segments=[seg];s.currentIndex=0;s._playSegment(0);
       const test={sourceMuted:v.muted,dubMuted:seg.audio.muted,volumeDuring:v.volume};
+      v.muted=false;
+      s.syncVolume();
+      test.dubVolume=seg.audio.volume;
+      test.unmutedVolume=v.volume;
       await Promise.resolve();seg.audio.currentTime=1;v.currentTime+=1;
       s.tick();
       s.stopTickMonitor();
+      test.volumeInGap=v.volume;
+      s.clear();
       return {...test, state:seg.state,volumeAfter:v.volume};
     }
     return {lang:a.settings.language,queue:window.__auditHeard,scheduled:a.scheduler.segments.map(s=>[s.caption.text,s.state]),replayOwnsAt4s:a._timeline.replay.some(c=>c.start<=4&&c.end>4)};
@@ -82,9 +101,11 @@ const evaluate=async fn=>sw.evaluate(async source=>{
 await sw.evaluate(()=>chrome.storage.local.set({mode:'auto'}));
 await page.waitForTimeout(150);
 assert.deepEqual(await evaluate('cache'), {cache:false,cacheWindow:0,max:7,mode:'auto',synthesis:false});
-assert.ok(calls.length > 0 && calls.every(r => r.url === '/api/v1/translate/local' && !r.hasFakeKey));
+const translateCalls = calls.filter(r => r.url.includes('/translate'));
+assert.ok(translateCalls.length > 0 && translateCalls.every(r => r.url === '/api/v1/translate/local' && !r.hasFakeKey) && calls.every(r => !r.hasFakeKey));
 assert.deepEqual(await page.evaluate(async () => (await indexedDB.databases()).map(d => d.name)), []);
 assert.equal(await sw.evaluate(async () => (await chrome.storage.local.getKeys()).some(k=>k.startsWith('avReplay3:'))), false);
+assert.deepEqual(await evaluate('notice'), ['The meeting starts now.']);
 assert.deepEqual(await evaluate('transition'), {key:'yt:secondClip2',queued:[],cues:[]});
 assert.deepEqual(await evaluate('replay'), ['One future cue.']);
 await sw.evaluate(()=>chrome.storage.local.set({language:'hi-IN'}));
@@ -94,6 +115,9 @@ assert.equal(change.lang,'hi-IN');
 assert.deepEqual(change.scheduled.map(row => row[1]), ['discarded','ready']);
 const audio = await evaluate('audio');
 assert.equal(audio.dubMuted,true);
+assert.equal(audio.dubVolume,0.7);
+assert.equal(audio.unmutedVolume,0,'source silent during dub');
+assert.equal(audio.volumeInGap,0,'source stays silent between phrases');
 assert.equal(audio.state,'completed');
 assert.equal(audio.volumeAfter,0.7);
 const popup = await c.newPage();

@@ -35,7 +35,7 @@ const DEFAULTS = {
   syncBuffer: 0,
   twoVoices: false,
   podcastSpeakers: false,
-  ducking: 1,
+  originalVolume: 0,
   engineUrl: 'http://127.0.0.1:8000',
   cacheWindow: 30,
   latePolicy: 'reschedule',
@@ -181,8 +181,8 @@ async function loadSettings() {
   $('podcast-speakers').onchange = e => saveSetting('podcastSpeakers', e.target.checked);
   $('two-voices').checked = settings.twoVoices;
   $('two-voices').onchange = e => saveSetting('twoVoices', e.target.checked);
-  els.ducking.value = settings.ducking;
-  els.volVal.textContent = `${settings.ducking}%`;
+  els.ducking.value = settings.originalVolume;
+  els.volVal.textContent = `${settings.originalVolume}%`;
   els.engineUrl.value = settings.engineUrl;
   els.cacheWindow.value = settings.cacheWindow;
   els.cacheWindowVal.textContent = `${settings.cacheWindow}s`;
@@ -235,7 +235,7 @@ function bindEvents() {
   });
   els.ducking.addEventListener('input', () => {
     els.volVal.textContent = `${els.ducking.value}%`;
-    saveSetting('ducking', Number(els.ducking.value));
+    saveSetting('originalVolume', Number(els.ducking.value));
   });
   els.cacheWindow.addEventListener('input', () => {
     els.cacheWindowVal.textContent = `${els.cacheWindow.value}s`;

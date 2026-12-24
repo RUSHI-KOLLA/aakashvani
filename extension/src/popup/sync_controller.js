@@ -41,7 +41,7 @@ class TimelineScheduler {
     this.video = null;
     this._monitorTimer = null;
     this._tickTimer = null;
-    this.duckLevel = 1;
+    this.duckLevel = 0;
     this._prevVolume = null;
     this._generation = 0;
     this.cacheWindowS = 30;
@@ -191,12 +191,53 @@ class TimelineScheduler {
     return invalidated;
   }
 
-  setVideo(video) { this.buffering = false; this.video = video; }
+  // Effective source-clock lateness of a segment: how far behind the
+  // original speech (caption start) playback would be now. The delayed
+  // (buffered) clock reads source-seconds, so subtract the buffer delay.
+  _sourceLateness(seg, now) {
+    const src = seg.caption?.startTime ?? seg.originalTargetStart;
+    if (src == null || now == null) return 0;
+    return (now - (this._sourceDelaySec || 0)) - src;
+  }
+
+  // Video-time end of a playing segment's audio. Occupancy must be based on
+  // the audio content duration divided by the effective playback rate, not
+  // the slot targetEnd: using targetEnd overestimates occupancy by the rate
+  // factor and inserts a ~0.3s silence gap before every chained segment.
+  _expectedEnd(s) {
+    if (s.playedAtVideo != null) {
+      const content = s.audioDurationSeconds || s.audio?.duration || s.baseDuration || 0;
+      const rate = s.effectiveRate || (this._currentRate * (s.correction || 1)) || 1;
+      if (content > 0 && rate > 0) return s.playedAtVideo + content / rate;
+    }
+    return s.targetEnd;
+  }
+
+  setVideo(video) {
+    const wasPlaying = this.segments.some(s => s.state === 'playing' && s.generation >= this._generation);
+    globalThis.AV_traceSafe?.('video.set', {
+      same: this.video === video,
+      oldVolume: this.video ? this.video.volume : null,
+      newVolume: video ? video.volume : null,
+      ducked: this._prevVolume !== null,
+    });
+    const changed = this.video !== video;
+    if (changed) this.duck(false);
+    this.buffering = false;
+    this.video = video;
+    // A player element swap must not unmute the original while a dub is
+    // still speaking: carry the attenuation to the new element.
+    if (changed && wasPlaying && video) this.duck(true);
+  }
 
   syncVolume() {
     const v = this.video;
     if (!v) return;
     if (this._prevVolume !== null && v.volume !== this._duckedVolume) {
+      globalThis.AV_traceSafe?.('volume.sync.reduck', {
+        volume: v.volume, ducked: this._duckedVolume, prev: this._prevVolume,
+        level: this.duckLevel,
+      });
       this._prevVolume = v.volume;
       this.duck(true);
     }
@@ -208,18 +249,25 @@ class TimelineScheduler {
     }
   }
 
-  // Lower/restore background video volume while a dub segment is playing.
+  // Keep the player's chosen volume for the dub. Apply the original audio
+  // mix continuously, including gaps between phrases, until playback stops.
   duck(on) {
     const v = this.video;
     if (!v) return;
+    const before = v.volume;
+    const prev = this._prevVolume;
     if (on) {
       if (this._prevVolume === null) this._prevVolume = v.volume;
-      v.volume = Math.max(0, Math.min(this._prevVolume ?? 1, (this.duckLevel ?? 10) / 100));
+      v.volume = Math.max(0, Math.min(this._prevVolume ?? 1, (this.duckLevel ?? 0) / 100));
       this._duckedVolume = v.volume;
     } else if (this._prevVolume !== null) {
       v.volume = this._prevVolume;
       this._prevVolume = null;
     }
+    globalThis.AV_traceSafe?.('duck', {
+      on, before, after: v.volume, prev, level: this.duckLevel,
+      element: v.tagName || 'clock', playing: this.segments.filter(s => s.state === 'playing').length,
+    });
   }
 
   // Start a periodic tick so segments play at their scheduled time even when
@@ -286,6 +334,11 @@ class TimelineScheduler {
         this._cleanupSegment(existing);
         this._segmentMetrics.segmentsDiscarded++;
         this._segmentMetrics.duplicateDiscards++;
+        globalThis.AV_traceSafe?.('scheduler.discard', {
+          reason: 'duplicate', id: existing.id,
+          text: (existing.caption.text || '').slice(0, 160),
+          targetStart: existing.targetStart, targetEnd: existing.targetEnd,
+        });
         this.logSegment(existing.id, 'discarded', {
           sequence_number: existing.sequenceNumber,
           generation: existing.generation,
@@ -332,6 +385,7 @@ class TimelineScheduler {
       );
       // Skip only if duplicate AND not growth AND not sliding window continuation
       if (hasDuplicate && !isGrowthOfPlaying && !isSlidingWindowOfPlaying) {
+        globalThis.AV_traceSafe?.('scheduler.skip', { reason: 'duplicate-while-playing', text: newText.slice(0, 160) });
         console.log(`[AakashVani] skipping duplicate segment while audio playing: "[redacted]"`);
         return;
       }
@@ -348,6 +402,13 @@ class TimelineScheduler {
     this.segments.splice(insertIdx, 0, seg);
     // If we inserted before currentIndex, bump it so we don't skip
     if (insertIdx <= this.currentIndex) this.currentIndex = insertIdx;
+    globalThis.AV_traceSafe?.('scheduler.add', {
+      id: seg.id, text: (caption.text || '').slice(0, 160),
+      targetStart: seg.targetStart, targetEnd: seg.targetEnd,
+      videoTime: this.video ? this.video.currentTime : null,
+      playing: this.segments.filter(s => s.state === 'playing').length,
+      audioDur: seg.audioDurationSeconds, fitRate: seg.fitRate,
+    });
   }
 
   _makeSegment(caption, audioBase64, audioDurationSeconds) {
@@ -355,9 +416,14 @@ class TimelineScheduler {
     // SCHEDULE AT READY TIME: Instead of trying to hit the original caption startTime
     // (which is often already past by the time TTS completes), schedule the dub to play
     // shortly after it's READY (translation+TTS done). This eliminates the 2-8s lateness.
-    // READY_LEAD = small buffer (500ms) so audio starts smoothly.
-    const READY_LEAD = caption.source === 'asr' ? 0.08 : 0.5; // 500ms from now
+    // The ready lead exists so a fresh segment does not start mid-cue; when the
+    // caption is already stale (the common live case) a 500ms lead is pure dead
+    // air after the previous segment, so it collapses to 80ms.
     const now = this.video ? this.video.currentTime : 0;
+    const captionTimePre = caption.startTime != null
+      ? caption.startTime - (this.video?.delayed ? 0 : TimelineScheduler.AUDIO_LEAD)
+      : null;
+    const READY_LEAD = caption.source === 'asr' || (captionTimePre != null && captionTimePre < now) ? 0.08 : 0.5;
     let targetStart, targetEnd;
     if (caption.startTime != null) {
       // Timeline-replayed cues carry their recorded start; it is authoritative —
@@ -381,6 +447,15 @@ class TimelineScheduler {
     // targetEnd is in video-time. When audio follows the video rate, the
     // video-time span is the audio's content duration (unscaled).
     if (caption.source === 'asr' && caption.duration > 0) targetEnd = targetStart + caption.duration;
+    // A late segment starts when its audio is ready, which can be after its
+    // caption ended. Never leave an inverted window (end < start): it forces
+    // maximum compression and corrupts the slot math for following segments.
+    if (targetEnd < targetStart) {
+      const spoken = Number.isFinite(audioDurationSeconds) && audioDurationSeconds > 0
+        ? audioDurationSeconds
+        : (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (caption.duration || 3));
+      targetEnd = targetStart + spoken;
+    }
     const baseDuration = targetEnd - targetStart;
     // Isochrony fit (research: Dubbing/isochrony-aware MT): compress audio to
     // the slot when the dub is longer than the cue window, pitch preserved.
@@ -498,6 +573,10 @@ class TimelineScheduler {
   // before it is considered obsolete and dropped. Prevents unbounded catch-up.
   static MAX_RESCHEDULE_DELAY = 8.0;
 
+  // Source-speech lateness beyond which stale queued segments are dropped
+  // to resynchronise (only when newer ready speech exists).
+  static RESYNC_LATENESS_SEC = 25.0;
+
   tick() {
     if (!this.video || this.video.paused || this.buffering) return;
     const now = this.video.currentTime;
@@ -542,6 +621,38 @@ class TimelineScheduler {
 
       // Skip segments that arrived too late for their target time
       if (seg.state === 'ready') {
+        // Bounded-lateness resync (checked on every path, including the
+        // play-now path below): in a cascade each segment waits only a few
+        // seconds behind its predecessor, so per-segment lateness stays
+        // small while source lateness grows without bound. Drop stale
+        // segments when newer ready speech exists so playback resynchronises
+        // instead of staying tens of seconds late for the whole session.
+        {
+          const srcLate0 = this._sourceLateness(seg, now);
+          const laterReady0 = this.segments.some((s, i) => i > this.currentIndex && s.state === 'ready' && s.generation >= this._generation);
+          if (srcLate0 > TimelineScheduler.RESYNC_LATENESS_SEC && laterReady0 && seg.generation >= this._generation) {
+            seg.state = 'discarded';
+            this._cleanupSegment(seg);
+            this._segmentMetrics.segmentsDiscarded++;
+            globalThis.AV_traceSafe?.('scheduler.resync-drop', { id: seg.id, srcLate: +srcLate0.toFixed(2) });
+            this.logSegment(seg.id, 'discarded', {
+              sequence_number: seg.sequenceNumber,
+              generation: seg.generation,
+              drop_reason: 'resync-drop',
+              lateness_ms: srcLate0 * 1000,
+              caption_text: (seg.caption.text || '').slice(0, 120),
+            });
+            this.currentIndex++;
+            if (this.onStaleDrop) { try { this.onStaleDrop(seg); } catch (_) {} }
+            continue;
+          }
+        }
+        // Never start a second dub while one is still speaking. A late
+        // segment inserted ahead of the playing one must wait for it.
+        if (this.segments.some(s => s !== seg && s.state === 'playing' && s.generation >= this._generation)) {
+          globalThis.AV_traceSafe?.('scheduler.wait', { id: seg.id, reason: 'other-segment-playing' });
+          break;
+        }
         // targetStart already includes AUDIO_LEAD (cue start - lead) —
         // do not subtract it again, or segments play early after a seek.
         const playAt = seg.targetStart;
@@ -592,10 +703,10 @@ class TimelineScheduler {
               // Only a currently playing segment can delay this one: tick()
               // stops at currentIndex, so later ready segments cannot play
               // before it. Exclude the late segment itself.
-              let queueAfter = now + TimelineScheduler.AUDIO_LEAD;
+              let queueAfter = now;
               for (const s of this.segments) {
                 if (s !== seg && s.state === 'playing') {
-                  queueAfter = Math.max(queueAfter, s.targetEnd);
+                  queueAfter = Math.max(queueAfter, this._expectedEnd(s));
                 }
               }
               const queueDelay = queueAfter - now;
@@ -625,7 +736,9 @@ class TimelineScheduler {
                 continue;
               }
               seg.targetStart = queueAfter;
-              seg.targetEnd = seg.targetStart + (seg.caption.duration || 3);
+              seg.targetEnd = seg.targetStart + (Number.isFinite(seg.audioDurationSeconds) && seg.audioDurationSeconds > 0
+                ? seg.audioDurationSeconds
+                : (seg.caption.duration || 3));
               console.log(`[AakashVani] late segment rescheduled (${lateBy.toFixed(1)}s late, catch-up ${catchUpDelay.toFixed(1)}s, queued after ${queueAfter.toFixed(2)}s): "[redacted]"`);
               this._segmentMetrics.segmentsRescheduled++;
               this.logSegment(seg.id, 'rescheduled', {
@@ -708,6 +821,13 @@ class TimelineScheduler {
   _playSegment(index, compress = false) {
     const seg = this.segments[index];
     if (seg.state !== 'ready') return;
+    // Defense in depth: tick() serializes playback, but a segment inserted
+    // out of order must never overlap one that is already speaking.
+    if (this.segments.some(s => s !== seg && s.state === 'playing')) {
+      globalThis.AV_traceSafe?.('scheduler.wait', { id: seg.id, reason: 'play-segment-blocked' });
+      return;
+    }
+    const overlap = this.segments.filter(s => s !== seg && s.state === 'playing').length;
     seg.state = 'playing';
     seg.scheduledAt = Date.now();
     // Both remaining and duration are media seconds. Apply user speed once.
@@ -718,21 +838,47 @@ class TimelineScheduler {
     const remaining = end - (this.video?.currentTime ?? seg.targetStart);
     const duration = seg.audioDurationSeconds || seg.audio.duration;
     const emphasis = seg.caption?.delivery?.emphasis || 0;
+    const srcLateness = this._sourceLateness(seg, this.video?.currentTime ?? seg.targetStart);
     // For a buffered cue the next start is known. Use available silence
     // first, then allow extra pitch-preserving compression for tight turns.
-    const maxRate = this.video?.delayed ? 1.6 : 1.12;
+    // In direct mode the cap rises with source lateness: a fixed 1.12x cap
+    // cannot recover when synthesis+playback fall behind fast speech, so
+    // lateness grew without bound (measured 11s -> 53s over 2 minutes).
+    let maxRate;
+    if (this.video?.delayed) maxRate = 1.6;
+    else if (srcLateness > 20) maxRate = 1.55;
+    else if (srcLateness > 10) maxRate = 1.4;
+    else if (srcLateness > 4) maxRate = 1.25;
+    else maxRate = 1.12;
     let correction = seg.fitRate || 1;
     if (duration > 0 && remaining > 0.4 && seg.caption?.endTime != null) {
       const ratio = duration / remaining;
       correction = ratio < 0.9 ? 1 : Math.min(maxRate, ratio);
     }
-    if (compress || remaining <= 0) correction = 1.12;
+    if (compress || remaining <= 0) correction = Math.min(maxRate, Math.max(1.12, correction));
+    // Slot-ratio correction alone perpetuates ~1.12x for chained rescheduled
+    // segments (their slots were derived from audio durations), so it never
+    // actually catches up. When source lateness is high, enforce a minimum
+    // compression floor for the tier so playback genuinely gains time.
+    if (!this.video?.delayed) {
+      const floor = srcLateness > 20 ? 1.4 : srcLateness > 10 ? 1.28 : srcLateness > 4 ? 1.18 : 1;
+      if (floor > 1) correction = Math.max(correction, Math.min(maxRate, floor));
+    }
     if (this.video?.delayed && !next) correction = Math.min(correction, 1.25);
     seg.correction = Math.max(0.9, Math.min(maxRate, correction + emphasis * 0.03));
     const rate = this._currentRate * seg.correction;
+    seg.effectiveRate = rate;
     seg.audio.playbackRate = rate;
     if (seg.caption?.delivery) seg.audio.volume = 0.9 + emphasis * 0.1;
     seg.audio.preservesPitch = true;
+    globalThis.AV_traceSafe?.('audio.play.request', {
+      id: seg.id, overlap,
+      targetStart: seg.targetStart, targetEnd: seg.targetEnd,
+      videoTime: this.video ? this.video.currentTime : null,
+      videoVolume: this.video ? this.video.volume : null,
+      prevVolume: this._prevVolume, duckLevel: this.duckLevel,
+      audioVolume: seg.audio.volume, rate: seg.audio.playbackRate,
+    });
     // Lower background video volume while the dub segment is speaking.
     this.duck(true);
     this._playAudio(seg);
@@ -756,6 +902,13 @@ class TimelineScheduler {
   }
 
   _recordStart(seg) {
+    globalThis.AV_traceSafe?.('audio.started', {
+      id: seg.id, targetStart: seg.targetStart, targetEnd: seg.targetEnd,
+      videoTime: this.video ? this.video.currentTime : null,
+      videoVolume: this.video ? this.video.volume : null,
+      prevVolume: this._prevVolume, audioVolume: seg.audio.volume,
+      audioCurrent: seg.audio.currentTime, rate: seg.audio.playbackRate,
+    });
     if (this.onSegmentPlaying) {
       try { this.onSegmentPlaying(seg); } catch (_) {}
     }
@@ -795,13 +948,18 @@ class TimelineScheduler {
   // Playback succeeded: restore ducking, notify lifecycle, advance lifecycle.
   _completeSegment(seg) {
     if (seg.state !== 'playing') return;
+    globalThis.AV_traceSafe?.('audio.completed', {
+      id: seg.id,
+      videoTime: this.video ? this.video.currentTime : null,
+      videoVolume: this.video ? this.video.volume : null,
+      prevVolume: this._prevVolume,
+      audioCurrent: seg.audio.currentTime, audioDuration: seg.audio.duration,
+    });
     seg.state = 'completed';
     try { URL.revokeObjectURL(seg.audio._blobUrl); } catch (_) {}
     seg.audioBase64 = null;
     seg.caption.audioBase64 = null;
     this._cleanupSegment(seg);
-    // Restore background video volume once the dub segment finishes.
-    this.duck(false);
     // TranscriptController lifecycle: playing → completed
     if (this.onSegmentCompleted) {
       try { this.onSegmentCompleted(seg); } catch (_) {}
@@ -843,6 +1001,11 @@ class TimelineScheduler {
   }
 
   _failSegment(seg, reason) {
+    globalThis.AV_traceSafe?.('audio.failed', {
+      id: seg.id, reason,
+      videoVolume: this.video ? this.video.volume : null,
+      prevVolume: this._prevVolume,
+    });
     seg.state = 'discarded';
     try { URL.revokeObjectURL(seg.audio && seg.audio._blobUrl); } catch (_) {}
     this._cleanupSegment(seg);
@@ -901,7 +1064,7 @@ class TimelineScheduler {
 class SyncController {
   constructor() {
     this.settings = {
-    ducking: 1,
+    originalVolume: 0,
     mode: 'auto',
     language: 'te-IN',
     ttsBackend: 'piper',
@@ -1018,7 +1181,7 @@ class SyncController {
 
     this._settingsReady = false;
     this._initPromise = new Promise(resolve => {
-    chrome.storage.local.get(['podcastSpeakers', 'syncBuffer', 'ducking', 'mode', 'language', 'ttsBackend', 'cacheWindow', 'asrFallback', 'twoVoices', 'cacheWindowS', 'latePolicy', 'maxCacheEntries', 'persistentCache'], (s) => {
+    chrome.storage.local.get(['podcastSpeakers', 'syncBuffer', 'originalVolume', 'mode', 'language', 'ttsBackend', 'cacheWindow', 'asrFallback', 'twoVoices', 'cacheWindowS', 'latePolicy', 'maxCacheEntries', 'persistentCache'], (s) => {
       this.settings = { ...this.settings, ...s };
       this.settings.cacheWindowS = s.cacheWindow ?? s.cacheWindowS ?? 30;
       this._cacheMax = Math.max(5,Math.min(200,Number(s.maxCacheEntries) || 20));
@@ -1026,7 +1189,7 @@ class SyncController {
       if (this.settings.ttsBackend === 'verba') this.settings.ttsBackend = 'piper';
       this.settings.asrFallback = !!this.settings.asrFallback;
       this.settings.persistentCache = this.settings.persistentCache !== false;
-      this.scheduler.duckLevel = this.settings.ducking ?? 1;
+      this.scheduler.duckLevel = this.settings.originalVolume ?? 0;
       this.scheduler.cacheWindowS = this.settings.cacheWindowS ?? 30;
       this.scheduler.latePolicy = this.settings.latePolicy ?? 'reschedule';
       this._settingsReady = true;
@@ -1235,9 +1398,10 @@ class SyncController {
         this.flush();
         this._startSpeech();
       }
-      if (ch.ducking) {
-        this.settings.ducking = ch.ducking.newValue;
-        this.scheduler.duckLevel = ch.ducking.newValue;
+      if (ch.originalVolume) {
+        this.settings.originalVolume = ch.originalVolume.newValue ?? 0;
+        this.scheduler.duckLevel = this.settings.originalVolume;
+        if (this.scheduler._prevVolume !== null) this.scheduler.duck(true);
       }
       if (ch.mode) {
         this.settings.mode = ch.mode.newValue;
@@ -1545,8 +1709,15 @@ class SyncController {
 
   _closeBuffer() {
     if (!this._buffer) return;
+    globalThis.AV_traceSafe?.('buffer.close', {
+      status: this._buffer.status,
+      outVolume: this._buffer.output?.volume,
+      inVolume: this._buffer.input?.volume,
+      playerVolume: this.video ? this.video.volume : null,
+    });
     const previous = this._buffer;
     this._buffer = null;
+    this.scheduler._sourceDelaySec = 0;
     this.scheduler.duck(false);
     previous.close();
     this.scheduler.setVideo(this.video);
@@ -1558,12 +1729,25 @@ class SyncController {
     if (this._buffer || this._bufferFailed || ![4,8,12].includes(seconds) ||
         !v || v.paused || v.seeking || v.readyState < 2 || v.playbackRate !== 1 ||
         typeof VideoBuffer === 'undefined') return;
+    // Transfer the user's volume, not the attenuated direct-playback level.
+    this.scheduler.duck(false);
+    globalThis.AV_traceSafe?.('buffer.open', {
+      seconds, playerVolume: v.volume, pendingSegments: this.scheduler.segments.length,
+    });
     this._buffer = new VideoBuffer(this, seconds);
+    this.scheduler._sourceDelaySec = seconds;
     try { this._buffer.start(); } catch { this._buffer.fail(); }
   }
 
   _startSpeech() {
     if (!this._settingsReady || this.settings.mode === 'off' || !this.video || !this._currentVideo()) return;
+    // Warm translator + voice models once per language/backend on attach so
+    // the first caption does not pay the multi-second cold load alone.
+    const warmKey = `${this.settings.language}|${this.settings.ttsBackend || 'piper'}`;
+    if (this._warmedKey !== warmKey) {
+      this._warmedKey = warmKey;
+      this._warmLanguage(this.settings.language);
+    }
     this._ensureBuffer();
     if (!this.video.paused && this.settings.podcastSpeakers && !this._speaker &&
         this.settings.ttsBackend === 'piper' && typeof SpeakerTracker !== 'undefined' &&
@@ -1601,7 +1785,11 @@ class SyncController {
     const isDuplicate = this.queue.some(q => (q.id || '') === cid) ||
       this.inflight.some(p => p._aakashCid === cid) ||
       this.scheduler.segments.some(s => (s.caption.id || '') === cid && (s.state === 'ready' || s.state === 'playing' || s.state === 'pending' || s.state === 'completed'));
-    if (isDuplicate) return;
+    if (isDuplicate) {
+      globalThis.AV_traceSafe?.('pipeline.duplicate', { id: cid, text: text.slice(0, 160) });
+      return;
+    }
+    globalThis.AV_traceSafe?.('pipeline.enqueue', { id: cid, source: caption.source, text: text.slice(0, 160) });
     if (this.queue.length >= MAX_QUEUE) {
       console.warn(`[AakashVani] queue full (${MAX_QUEUE}) — dropping oldest committed segment`);
       this.queue.shift();
@@ -1664,7 +1852,14 @@ class SyncController {
     }
     if (!segments || segments.length === 0) return null;
 
-    for (const segment of segments) this._recordAndEnqueue(segment);
+    for (const segment of segments) {
+      globalThis.AV_traceSafe?.('segment.commit', {
+        id: segment.id, source: segment.source, reason: segment.commitReason,
+        text: (segment.text || '').slice(0, 160),
+        start: segment.startTime, end: segment.endTime,
+      });
+      this._recordAndEnqueue(segment);
+    }
     return segments;
   }
 
@@ -2172,8 +2367,12 @@ class SyncController {
     if (cached?.provider) this._translationProvider = cached.provider;
     if (translated) {
       this._metrics?.recordCacheHit();
+      globalThis.AV_traceSafe?.('translate.cache.hit', { text: (translated || '').slice(0, 160) });
     } else {
       this._metrics?.recordCacheMiss();
+      globalThis.AV_traceSafe?.('translate.request', {
+        text: input.slice(0, 160), lang, mode: settings.mode || 'auto',
+      });
       let res;
       try {
         res = await chrome.runtime.sendMessage({
@@ -2199,6 +2398,9 @@ class SyncController {
       }
       translated = res.translated;
       const provider = res.source || 'chrome';
+      globalThis.AV_traceSafe?.('translate.result', {
+        ok: true, provider, text: (translated || '').slice(0, 160),
+      });
       if (!translated) throw new Error('empty translation');
 
       // Cache translation with context-aware key
@@ -2239,20 +2441,31 @@ class SyncController {
     const voiceId = this._voiceFor(caption);
     const alternate = !settings.podcastSpeakers && !!caption.delivery?.alternate && !!settings.twoVoices;
     let ttsCacheKey = `${translated}|${lang}|${backend}` + (voiceId ? '|fec14c55:'+voiceId : '');
-    const seconds = backend === 'piper' && lang !== 'kn-IN' && caption.source !== 'dom' &&
-      caption.duration > 0.4 && caption.duration <= 120 ? Math.round(caption.duration * 10) / 10 : null;
+    // Give Piper a real target slot for every source: DOM/assembled captions
+    // carry the utterance span (start..end), TextTrack/timeline carry the
+    // cue duration. Fitting pace to the slot is what keeps the dub from
+    // falling further behind fast speech; it used to be skipped for DOM.
+    const slotSeconds = caption.endTime != null && caption.startTime != null
+      ? caption.endTime - caption.startTime
+      : caption.duration;
+    const seconds = backend === 'piper' && lang !== 'kn-IN' &&
+      slotSeconds > 0.4 && slotSeconds <= 120 ? Math.round(slotSeconds * 10) / 10 : null;
     ttsCacheKey += (seconds ? '|slot'+seconds : '') + (alternate ? '|alt1' : '');
     let audioBase64 = this._ttsCache.get(ttsCacheKey);
     let ttsDuration = this._ttsDurations.get(ttsCacheKey) || null;
     let ttsRequestId = null;
     if (audioBase64) {
       this._metrics?.recordCacheHit();
+      globalThis.AV_traceSafe?.('tts.cache.hit', { text: (translated || '').slice(0, 160) });
       if (ttsDuration == null) {
         ttsDuration = _wavSecondsFromBase64(audioBase64);
         if (Number.isFinite(ttsDuration)) this._ttsDurations.set(ttsCacheKey, ttsDuration);
       }
     } else {
       this._metrics?.recordCacheMiss();
+      globalThis.AV_traceSafe?.('tts.request', {
+        text: (translated || '').slice(0, 160), lang, backend, seconds,
+      });
       let tts;
       try {
         tts = await chrome.runtime.sendMessage({ type: 'TTS_ONLY', text: translated, language: lang, backend, alternate, seconds, voiceId });
@@ -2286,6 +2499,10 @@ class SyncController {
       ttsDuration = tts.duration_seconds != null ? tts.duration_seconds : tts.duration;
       if (!Number.isFinite(ttsDuration)) ttsDuration = _wavSecondsFromBase64(audioBase64);
       ttsRequestId = tts.request_id;
+      globalThis.AV_traceSafe?.('tts.result', {
+        ok: true, duration: Number.isFinite(ttsDuration) ? ttsDuration : null,
+        bytes: audioBase64 ? audioBase64.length : 0,
+      });
       // Cache TTS
       if (this._ttsCache.size >= this._cacheMax) {
         const firstKey = this._ttsCache.keys().next().value;
@@ -2544,12 +2761,17 @@ class SyncController {
   pauseDubbed() {
     // Pausing freezes the source clock. Keep partial speech for resume.
     const seg = this.scheduler.segments[this.scheduler.currentIndex];
+    globalThis.AV_traceSafe?.('playback.pause', {
+      id: seg?.id, state: seg?.state, audioPaused: seg?.audio?.paused,
+      videoVolume: this.video ? this.video.volume : null,
+      prevVolume: this.scheduler._prevVolume,
+    });
     if (seg && seg.state === 'playing' && !seg.audio.paused) {
       try { seg.audio.pause(); } catch (_) {}
       this._stopDriftMonitor();
       this.scheduler.stopTickMonitor();
-      // Restore background video volume while the dub is paused.
-      this.scheduler.duck(false);
+      // Keep the mix in place through waiting/resume. The player can
+      // start producing audio before the 'playing' event reaches us.
       console.log('[AakashVani] dub paused (video paused)');
     }
     // Also pause AudioPlayoutNode for streaming TTS
@@ -2565,12 +2787,16 @@ class SyncController {
       return;
     }
     const seg = this.scheduler.segments[this.scheduler.currentIndex];
+    globalThis.AV_traceSafe?.('playback.resume', {
+      id: seg?.id, state: seg?.state, audioPaused: seg?.audio?.paused,
+      videoVolume: this.video ? this.video.volume : null,
+      prevVolume: this.scheduler._prevVolume,
+    });
     if (seg && seg.state === 'playing' && seg.audio.paused) {
+      this.scheduler.duck(true);
       this.scheduler._playAudio(seg);
       this._startDriftMonitor();
       this.scheduler.startTickMonitor();
-      // Re-apply background volume ducking now that the dub is speaking again.
-      this.scheduler.duck(true);
       console.log('[AakashVani] dub resumed');
     } else {
       this.scheduler.tick();
@@ -2700,7 +2926,7 @@ class SyncController {
     this.scheduler.duck(on);
     // Also duck AudioPlayoutNode for streaming TTS (Task 4)
     if (this._playout) {
-      this._playout.duck(on ? (this.settings.ducking ?? 1) / 100 : 1.0);
+      this._playout.duck(on ? (this.settings.originalVolume ?? 0) / 100 : 1.0);
     }
   }
 

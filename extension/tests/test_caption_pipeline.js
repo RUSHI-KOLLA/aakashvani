@@ -621,11 +621,13 @@ async function testFullPipeline() {
   assertEq(env.enqueued.length, 1, 'caption enqueued');
   assertEq(env.controller.scheduler.segments.length, 1, 'scheduler segment created');
   // audio.play() not called because video time doesn't advance in test
-  // Segment state is 'ready' (scheduled for 6.2s, video at 5.7s)
+  // Segment state is 'ready' (scheduled for 5.78s, video at 5.7s): the
+  // caption is already stale by TTS completion, so the collapsed 80ms lead
+  // applies instead of the fresh-segment 500ms lead.
   const seg = env.controller.scheduler.segments[0];
   if (seg) {
     assertEq(seg.caption.text, 'Full pipeline text.', 'segment carries caption text');
-    assertEq(seg.targetStart, 6.2, 'DOM segment scheduled from ready time (capture + TTS latency)');
+    assertEq(seg.targetStart, 5.78, 'DOM segment scheduled from ready time (capture + TTS latency)');
     assertEq(seg.state, 'ready', 'segment is ready, not yet playing (video time not reached)');
   }
 }

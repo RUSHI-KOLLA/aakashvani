@@ -71,6 +71,42 @@ async function run() {
     assert(validateCaption(makeCaption('...')).ok === false, 'no-speech-chars fails');
   }
 
+  {
+    const tc = new TranscriptController();
+    for (const text of ['English (auto-generated) Click for settings',
+        'English (auto-generated)\nClick ⚙️ for settings', 'English (auto-generated)Click for settings',
+        'English auto generated Click for settings', 'English (auto-generated).', 'Click ⚙ for settings',
+        'Click for settings English (auto-generated)']) {
+      assert(!validateCaption(makeCaption(text)).ok, 'player notice rejected: ' + text);
+    }
+    const mixed = tc.ingestCaption(makeCaption('English (auto-generated) Click for settings Welcome back.'));
+    assertEq(mixed?.text, 'Welcome back.', 'keep actual dialogue alongside the player notice');
+    assertEq(tc.ingestCaption(makeCaption('English (auto-generated) Welcome back.'))?.text,
+      'Welcome back.', 'keep speech when only the track label is shown');
+    const trailing = tc.ingestCaption(makeCaption('Welcome back. English (auto-generated) Click for settings'));
+    assertEq(trailing?.text, 'Welcome back.', 'remove trailing player notice');
+    assertEq(tc.ingestCaption(makeCaption('Welcome back. English (auto-generated)'))?.text,
+      'Welcome back.', 'remove trailing track label even without the hint');
+    assertEq(tc.ingestCaption(makeCaption('Click for settings English (auto-generated) Welcome back.'))?.text,
+      'Welcome back.', 'remove notice when the hint renders before the label');
+    const real = 'I use auto-generated captions in my settings.';
+    assertEq(tc.ingestCaption(makeCaption(real))?.text, real, 'preserve speech about settings');
+    const realEnglish = 'English auto-generated captions are hard to read.';
+    assertEq(tc.ingestCaption(makeCaption(realEnglish))?.text, realEnglish,
+      'preserve real speech containing the label words');
+    // A later cue opening with the committed chain's first word must not
+    // lose that word to a 1-word prefix "overlap" (runtime fixture:
+    // "GenZ slang: ..." committed as "slang: ...").
+    const tc2 = new TranscriptController();
+    const first = tc2.ingestCaption(makeCaption('GenZ kids love Instagram.', 0, 3), 'texttrack', 0);
+    tc2.reconcile(first);
+    tc2.forceCommit(first, 'test');
+    const second = tc2.ingestCaption(makeCaption('GenZ slang is everywhere.', 10, 13), 'texttrack', 10);
+    const segs = tc2.reconcile(second);
+    const kept = (segs && segs[0] && segs[0].text) || tc2.uncommitted || '';
+    assert(kept.includes('GenZ'), 'later cue keeps opening word shared with committed head: ' + kept);
+  }
+
   section('3. Word-level diff (reconciliation)');
 
   {

@@ -113,6 +113,17 @@ function _wordPrefixLen(wa, wb) {
   return len;
 }
 
+// Prefix length usable as a strip amount. A single-word match is a
+// coincidence (the committed chain's first word recurs constantly in
+// speech — e.g. a later cue starting "GenZ ..." when the first committed
+// words were "GenZ kids ..."), and stripping it eats a genuinely new word.
+// Windows re-showing committed text match for many words, so requiring
+// >= 2 keeps the dedup behaviour without the false positive.
+function _prefixStripLen(wa, wb) {
+  const len = _wordPrefixLen(wa, wb);
+  return len >= 2 ? len : 0;
+}
+
 // Bug 11 fix: the committed chain accumulates residual commits, so a windowed
 // cue's re-shown prefix can sit at the committed chain's head (full re-show of
 // the window) or its tail (sliding-window overlap). A match in an arbitrary
@@ -172,7 +183,44 @@ function _commonPrefixLen(a, b) {
 // Caption validation
 // ---------------------------------------------------------------
 
-const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \(auto-generated\)|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
+const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \((?:auto-generated)\)|english auto[-\s]generated|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
+
+// YouTube can render this startup notification as several caption spans.
+// Remove only the notification, including when joined to the first sentence.
+const CAPTION_TRACK_LABEL = /\benglish\s*(?:\([a-z -]+\)\s*)?\(\s*auto[-\s\u2010-\u2015]?generated\s*\)[\s.:,–—-]*/i;
+const PLAIN_TRACK_LABEL = /\benglish\s+auto[-\s]generated\b[\s.:,–—-]*/i;
+const CAPTION_SETTINGS_HINT = /(?:^|\s)click\s*(?:⚙\uFE0F?\s*)?for\s+settings\b[\s.:,–—-]*/i;
+function stripCaptionNotice(value) {
+  let text = (value || '').replace(/[\u200B-\u200D\uFEFF]/g, ' ').trim();
+  // The player renders the settings hint before or after the track label.
+  const hadHint = CAPTION_SETTINGS_HINT.test(text);
+  if (hadHint) text = text.replace(CAPTION_SETTINGS_HINT, ' ').trim();
+
+  const formatted = text.match(CAPTION_TRACK_LABEL);
+  if (formatted) {
+    const before = text.slice(0, formatted.index);
+    const after = text.slice(formatted.index + formatted[0].length);
+    // A formatted label is UI chrome at a line edge or anywhere alongside the
+    // settings hint. A mid-sentence label without the hint can be real speech
+    // ("... English (auto-generated) captions ...") and is preserved.
+    if (hadHint || !before.trim() || !after.trim()) {
+      return (before + ' ' + after).trim();
+    }
+    return text;
+  }
+
+  const plain = text.match(PLAIN_TRACK_LABEL);
+  if (plain) {
+    const before = text.slice(0, plain.index);
+    const after = text.slice(plain.index + plain[0].length);
+    // Plain words can be part of a real sentence; strip them only when the
+    // notification's settings hint accompanied them or nothing else remains.
+    if (hadHint || (!before.trim() && !after.trim())) {
+      return (before + ' ' + after).trim();
+    }
+  }
+  return text;
+}
 
 function isYouTubeUI(text) {
   const t = (text || '').trim();
@@ -187,7 +235,7 @@ function validateCaption(caption) {
   if (!caption) return { ok: false, reason: 'empty' };
   const text = (caption.text || '').trim();
   if (!text) return { ok: false, reason: 'empty' };
-  if (isYouTubeUI(text)) return { ok: false, reason: 'youtube-ui' };
+  if (isYouTubeUI(stripCaptionNotice(text))) return { ok: false, reason: 'youtube-ui' };
   if (!/[\p{L}\p{N}]/u.test(text)) return { ok: false, reason: 'no-speech-chars' };
   return { ok: true };
 }
@@ -342,6 +390,10 @@ class TranscriptController {
     const validation = validateCaption(rawCaption);
     if (!validation.ok) {
       this._counters.captionsRejected++;
+      globalThis.AV_traceSafe?.('transcript.reject', {
+        source, reason: validation.reason,
+        text: (rawCaption && rawCaption.text || '').slice(0, 160),
+      });
       this._log('debug', `caption rejected: ${validation.reason}`, { source });
       return null;
     }
@@ -408,8 +460,15 @@ class TranscriptController {
     // committed words never re-enter the pending region (Bug 11 fix).
     // Independent final ASR windows do not carry rolling subtitle prefixes.
     // The timestamp signature below still rejects a retry of the same window.
+    // A 1-word forward-prefix match only strips for same-cue growth (or
+    // seeded state with no cue-time history). For a genuinely LATER timed
+    // cue it is a coincidence — the committed chain's first word recurs in
+    // new speech ("GenZ slang..." after "GenZ kids...") — and stripping it
+    // silently deletes a spoken word (runtime fixture evidence).
+    const isLaterTimedCue = this._maxCommittedCueTime != null &&
+      caption.startTime != null && caption.startTime > this._maxCommittedCueTime;
     const kw = caption.source === 'asr' && caption.startTime > this._maxCommittedCueTime
-      ? 0 : Math.max(_wordPrefixLen(committedW, newWords), _recentRunAnchor(committedW, newWords));
+      ? 0 : Math.max(isLaterTimedCue ? _prefixStripLen(committedW, newWords) : _wordPrefixLen(committedW, newWords), _recentRunAnchor(committedW, newWords));
     const residualWords = newWords.slice(kw);
     const residualText = residualWords.join(' ');
 
@@ -446,9 +505,13 @@ class TranscriptController {
       if (this.uncommitted) {
         // residualWords is already committed-stripped. Strip any pending words
         // that overlap its head (same-cue growth or a sliding-window re-show)
-        // so neither committed nor pending words are appended twice.
+        // so neither committed nor pending words are appended twice. A
+        // 1-word head match strips only when it re-shows the ENTIRE pending
+        // text (same-passage growth); a partial 1-word coincidence (pending
+        // "GenZ kids", residual "GenZ slang") must not eat the new word.
+        const pfx = _wordPrefixLen(pendingWords, residualWords);
         const overlap = Math.max(
-          _wordPrefixLen(pendingWords, residualWords),
+          (pfx >= 2 || (pfx === pendingWords.length && pfx > 0)) ? pfx : 0,
           _recentRunAnchor(pendingWords, residualWords),
         );
         residualToAppend = residualWords.slice(overlap).join(' ');
@@ -763,9 +826,14 @@ class TranscriptController {
   }
 
   _detectPhraseBoundary(text) {
+    const trimmed = text.trim();
+    // Ellipsis = continuation, not a boundary (ASR partial windows end
+    // mid-thought with "..."). The stability/deadline paths still commit
+    // such fragments eventually when no continuation arrives.
+    if (/\.\.\.$/.test(trimmed) || /…$/.test(trimmed)) return false;
     // Punctuation that strongly indicates phrase end
     const endPunct = /[.!?।।…]+$/;
-    if (endPunct.test(text.trim())) return true;
+    if (endPunct.test(trimmed)) return true;
     // Clause boundary
     const clausePunct = /[,;:]$/;
     if (clausePunct.test(text.trim()) && text.length > this.config.MIN_PAUSE_CHARS) return true;
@@ -1028,7 +1096,7 @@ class TranscriptController {
 // musical-note glyphs in caption text. Strip them so TTS never speaks them.
 const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^\]]*\]|\([^)]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^)]*\)/gi;
 function cleanCaptionText(text) {
-  return (text || '')
+  return stripCaptionNotice(text)
     .replace(NON_SPEECH_ANNOTATION, ' ')
     .replace(/[♪♫♬♩]+/g, ' ')
     .replace(/[\u200B-\u200D\uFEFF]/g, ' ')
@@ -1044,6 +1112,7 @@ if (typeof window !== 'undefined') {
   window.AV_CONFIG = CONFIG;
   window.AV_validateCaption = validateCaption;
   window.AV_wordDiff = wordDiff;
+  window.AV_stripCaptionNotice = stripCaptionNotice;
   window.AV_cleanCaptionText = cleanCaptionText;
 }
 

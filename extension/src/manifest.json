@@ -19,6 +19,7 @@
         "http://127.0.0.1:8080/*"
       ],
       "js": [
+        "popup/trace.js",
         "popup/transcript_controller.js",
         "popup/utterance_assembler.js",
         "popup/contextual_translator.js",

@@ -37,6 +37,11 @@ class CueTimeline {
     this._pending = [];   // captions recorded before _load finished
   }
 
+  _speech(text) {
+    if (typeof text !== 'string') return '';
+    return window.AV_stripCaptionNotice?.(text) ?? text;
+  }
+
   _norm(text) {
     return (text || '').trim().replace(/\s+/g, ' ').toLowerCase();
   }
@@ -55,7 +60,10 @@ class CueTimeline {
         if (this.enabled) {
           const rec = (await chrome.storage.local.get(key))[key];
           if (rec?.videoKey === this.videoKey && Array.isArray(rec.cues)) {
-            this.cues = rec.cues;
+            // Old replay entries bypass live caption validation. Clean them
+            // before they can claim playback time or hide valid live cues.
+            this.cues = rec.cues.map(c => ({...c, text: this._speech(c?.text)}))
+              .filter(c => c.text);
             this.snapshot();
             this._loadedFromStorage = this.cues.length > 0;
             for (const c of this.cues) this._byKey.set(this._key(c.start, c.text), true);
@@ -81,6 +89,7 @@ class CueTimeline {
    */
   record(text, start, end, source = 'dom', delivery) {
     if (!this.videoKey) return false;
+    text = this._speech(text);
     const norm = this._norm(text);
     if (!norm) return false;
     if (!Number.isFinite(start) || start < 0) return false;

@@ -27,6 +27,36 @@ assert.deepEqual(turns.flushAll(),[]);
 turns.ingestSegment(line(7,'A final fragment',7));
 turns.flushAll();
 assert.equal(heard.at(-1).text,'A final fragment');
+{
+  // Deadline flush: a lone non-terminal fragment is held for the next
+  // fragment, then flushed when the hold expires (fake timers).
+  const realSet = global.setTimeout, realClear = global.clearTimeout;
+  let cb = null, ms = null;
+  global.setTimeout = (fn, delay) => { cb = fn; ms = delay; return 1; };
+  global.clearTimeout = () => {};
+  try {
+    const t2 = new UtteranceAssembler({getVideoTime:() => 0, holdMs:50, maxHoldMs:5000});
+    const heard2 = [];
+    t2.onUtteranceReady = u => heard2.push(u);
+    t2.ingestSegment(line(10,'A lone fragment',10));
+    assert.equal(heard2.length, 0, 'fragment held for a possible continuation');
+    assert.ok(ms >= 0 && ms <= 50, `deadline armed within hold (${ms}ms)`);
+    t2.ingestSegment(line(11,'continues here.',11));
+    assert.equal(heard2.length, 1, 'completed sentence flushes immediately');
+    assert.equal(heard2[0].text, 'A lone fragment continues here.');
+    t2.ingestSegment(line(12,'Another lone fragment',12));
+    cb();
+    assert.equal(heard2.length, 2, 'deadline flushes a fragment with no continuation');
+    assert.equal(heard2[1].text, 'Another lone fragment');
+    t2.ingestSegment(line(13,'And I want...',13));
+    assert.equal(heard2.length, 2, 'ellipsis fragment is not a sentence boundary');
+    t2.ingestSegment(line(14,'to understand.',14));
+    assert.equal(heard2.length, 3, 'continuation merges after an ellipsis fragment');
+    assert.equal(heard2[2].text, 'And I want... to understand.');
+  } finally {
+    global.setTimeout = realSet; global.clearTimeout = realClear;
+  }
+}
 const tc = new TranscriptController();
 for (const start of [0,4,16]) {
   const cap = tc.ingestCaption(line(start,'Welcome to our show.',start),'asr',start);
@@ -61,11 +91,11 @@ delayed.clock = {currentTime:10};
 delayed.output = {playbackRate:1};
 const queue = delayed.owner.scheduler.segments;
 queue.push({state:'completed',targetEnd:9.6},{state:'ready',targetStart:12});
-assert.equal(delayed.recoveryRate(6),1.35);
+assert.equal(delayed.recoveryRate(6),1.5);
 assert.equal(delayed.recoveryRate(0),1);
 queue[1].state='playing';
-assert.equal(delayed.recoveryRate(6),1.04);
+assert.equal(delayed.recoveryRate(6),1.25);
 queue[1].state='ready';
 queue[1].targetStart=10.1;
-assert.equal(delayed.recoveryRate(6),1.04);
+assert.equal(delayed.recoveryRate(6),1.12);
 console.log('PASS bounded recovery in prepared gaps only');

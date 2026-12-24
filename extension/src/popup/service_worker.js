@@ -61,7 +61,7 @@ async function getActiveYoutubeTab() {
 }
 
 async function getSettings() {
-  return chrome.storage.local.get(['mode', 'language', 'apiKey', 'cloudFallback', 'ttsBackend', 'ducking', 'engineUrl']);
+  return chrome.storage.local.get(['mode', 'language', 'apiKey', 'cloudFallback', 'ttsBackend', 'originalVolume', 'engineUrl']);
 }
 
 async function getEngineUrl() {
@@ -283,7 +283,18 @@ async function synthesizeSpeechStream(text, language, tabId) {
   }
 }
 
+// Single-flight per language+backend: warm-up, attach and 503-triggered
+// prepares must not spawn competing download/poll loops for one checkpoint.
+const _prepareFlights = new Map();
 async function prepareCheckpoint(lang, backend = 'piper') {
+  const flightKey = `${backend}|${lang}`;
+  if (_prepareFlights.has(flightKey)) return _prepareFlights.get(flightKey);
+  const flight = _prepareCheckpointInner(lang, backend);
+  _prepareFlights.set(flightKey, flight);
+  try { return await flight; } finally { _prepareFlights.delete(flightKey); }
+}
+
+async function _prepareCheckpointInner(lang, backend = 'piper') {
   const engine = await getEngineUrl();
   const isPiper = backend === 'piper';
   const start = await fetch(`${engine}/api/v1/${isPiper ? 'tts/piper' : 'tts'}/prepare`, {
@@ -337,6 +348,25 @@ async function warmLanguage(language, backend) {
         .then((r) => { console.log(`[AakashVani] warm-up ${language}: checkpoint ${r && r.ok ? 'ready' : 'pending/failed'}`); })
         .catch(() => {});
       result.checkpoint = 'started';
+      // 3) Actually load the inference models (voice session + local
+      //    translator) with tiny throwaway requests. Without this the first
+      //    real caption pays the full cold load (~4s translate + ~6s TTS in
+      //    runtime traces) while the video is already playing.
+      (async () => {
+        try {
+          const settings = await getSettings();
+          const engine = await getEngineUrl();
+          await translateViaOffscreen({
+            text: 'Hello',
+            targetLang: language,
+            mode: settings.mode || 'auto',
+            cloudFallback: false,
+            apiKey: '',
+            engineUrl: engine,
+          }, 0).catch(() => null);
+          await synthesizeSpeech('Hello', language, backend || 'piper', '').catch(() => null);
+        } catch (_) {}
+      })();
     }
   } finally {
     _warmingLanguages.delete(language);

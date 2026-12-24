@@ -111,6 +111,14 @@ def test_piper_synthesize_real_telugu():
     assert_(int((data != 0).sum()) > 0, "audio contains signal")
     assert_(piper_tts.is_loaded(), "tts marked loaded after synthesize")
     assert_(piper_tts.current_language() == "te-IN", "current language te-IN")
+    # Edge silences are trimmed: a short utterance must start speaking almost
+    # immediately instead of after Piper's 0.3s+ leading pad.
+    import numpy as np
+    sig = np.abs(data)
+    peak = float(sig.max()) if sig.size else 0.0
+    above = np.flatnonzero(sig > max(0.01, peak * 0.02))
+    lead = (above[0] / sr) if above.size else 999.0
+    assert_(lead < 0.25, f"leading silence trimmed ({lead:.2f}s)")
     print(f"  Telugu synth: {len(wav)} bytes, {dur:.2f}s, sr={sr}, nonzero={int((data != 0).sum())}")
 
 
@@ -173,6 +181,21 @@ def test_piper_unsupported_lang():
             assert_(False, f"expected ValueError for unsupported {lang}")
         except ValueError as exc:
             assert_("Unsupported target language" in str(exc), f"{lang} unsupported: {exc}")
+
+
+def test_piper_sanitize_brand_splitting():
+    # CamelCase brands/acronyms are split so espeak pronounces them as
+    # separate words/letters (GenZ -> "Gen Z", ChatGPT -> "Chat GPT").
+    cases = {
+        "GenZ and ChatGPT": "Gen Z and Chat GPT",
+        "iPhone15": "i Phone 15",
+        "APIKey": "API Key",
+        "YouTube and TikTok": "You Tube and Tik Tok",
+        "నమస్తే": "నమస్తే",
+    }
+    for src, expected in cases.items():
+        got = piper_tts._sanitize_text(src)
+        assert_(got == expected, f"sanitize {src!r} -> {got!r}, expected {expected!r}")
 
 
 def test_piper_empty_text():

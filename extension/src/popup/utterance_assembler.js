@@ -5,6 +5,15 @@ class UtteranceAssembler {
     this.generation = 0;
     this.pipelineLatencyMs = 2500;
     this.getVideoTime = options.getVideoTime || (() => 0);
+    // Live caption fragments commit roughly one per phrase (~2-2.5s of
+    // speech apart in runtime traces). Holding only ~300ms — the old
+    // behaviour once playback fell behind — flushed every fragment alone,
+    // which multiplied per-fragment silence/TTS overhead and let lateness
+    // grow without bound. Hold for the next fragment instead, but flush
+    // complete sentences immediately and cap the total hold.
+    this.holdMs = options.holdMs ?? 3400;
+    this.maxHoldMs = options.maxHoldMs ?? 9000;
+    this.maxSpanSec = options.maxSpanSec ?? 4.5;
   }
 
   setGeneration(gen) {
@@ -29,7 +38,7 @@ class UtteranceAssembler {
       prev = null;
     }
     if (!prev) {
-      this.pending = {...seg, ids:[seg.id], sourceIds:[seg.sourceId].filter(Boolean), speakerId, generation:this.generation, since:Date.now()};
+      this.pending = {...seg, ids:[seg.id], sourceIds:[seg.sourceId].filter(Boolean), speakerId, generation:this.generation, since:Date.now(), lastAt:Date.now()};
     } else {
       let words = seg.text.trim().split(/\s+/);
       // Only remove repeated text at an overlapping revision of the same cue.
@@ -47,13 +56,23 @@ class UtteranceAssembler {
       if (seg.sourceId) prev.sourceIds.push(seg.sourceId);
       prev.endTime = Math.max(prev.endTime,seg.endTime);
       prev.duration = prev.endTime - prev.startTime;
+      prev.lastAt = Date.now();
     }
     const p = this.pending;
-    const complete = /[.!?।]["')’”]*$/.test(p.text.trim()) ||
-      /^(yes|no|right|okay|yeah|nope|sure|thanks)$/i.test(p.text.trim());
-    if (complete || p.text.length >= 260) return this.flushAll('boundary');
-    const remaining = (p.startTime - this.getVideoTime())*1000 - this.pipelineLatencyMs - 150;
-    const wait = Math.max(0, Math.min(3800, Math.max(280, remaining)) - (Date.now()-p.since));
+    const trimmed = p.text.trim();
+    // A trailing ellipsis marks a thought continuing in the next fragment
+    // (common in ASR partial windows), not a sentence end.
+    const hem = /\.\.\.\s*$/.test(trimmed) || /…\s*$/.test(trimmed);
+    const complete = !hem && (/[.!?।]["')’”]*$/.test(trimmed) ||
+      /^(yes|no|right|okay|yeah|nope|sure|thanks)$/i.test(trimmed));
+    const spanSec = (p.endTime ?? p.startTime) - (p.startTime ?? 0);
+    if (complete || p.text.length >= 260 || spanSec >= this.maxSpanSec) return this.flushAll('boundary');
+    // Wait for the next fragment of the same sentence. The deadline is
+    // measured from the last fragment arrival (reset on every join) with a
+    // total cap, instead of expiring ~280ms after the first fragment
+    // whenever playback is already behind the source clock.
+    const deadline = Math.min((p.lastAt ?? p.since) + this.holdMs, p.since + this.maxHoldMs);
+    const wait = Math.max(0, deadline - Date.now());
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.flushAll('deadline'), wait);
   }

@@ -40,6 +40,10 @@ The first distinct voice uses Maya in Telugu or Pratham in Hindi. The second use
 
 Translation now groups related fragments before calling the existing translation engine. A small dialogue history helps interpret short ambiguous replies. The included [20-turn comparison](docs/PODCAST_TRANSLATIONS.md) shows unedited synthetic examples in both languages. Idioms, conversational style and factual accuracy still need human review.
 
+## Original audio
+
+The **Original audio** slider starts at 0% even if you previously saved a ducking level. Once dubbed speech starts, the original soundtrack stays silent between lines. This mutes background music and effects along with English speech. Raise the slider to mix in the original soundtrack. Select **Off** to restore the player volume.
+
 ## Synchronized video buffering (experimental)
 
 Reload the extension, refresh the video tab and choose **Picture and speech → Video buffer** before pressing Play. Use **8 seconds** with speech recognition, **4 seconds** with captions, or **12 seconds** for slower inference. Use **Off** for direct playback. This feature defaults to Off.

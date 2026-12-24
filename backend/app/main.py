@@ -138,6 +138,7 @@ def _asr_fields() -> dict:
 
 
 @app.get("/api/v1/health", tags=["Health"])
+@app.get("/health", tags=["Health"], include_in_schema=False)
 async def health():
     from app.services import piper_tts, indic_tiny_tts_service, local_translate_service, piper_models, podcast_models
 

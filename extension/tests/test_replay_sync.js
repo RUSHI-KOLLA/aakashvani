@@ -49,6 +49,7 @@ function makeTimelineSandbox(href) {
   sandbox.globalThis = sandbox;
   sandbox.module = { exports: {} };
   vm.createContext(sandbox);
+  vm.runInContext(TC_SRC, sandbox, { filename: 'transcript_controller.js' });
   vm.runInContext(CUE_SRC, sandbox, { filename: 'cue_timeline.js' });
   return sandbox;
 }
@@ -83,6 +84,18 @@ async function testCueTimeline() {
   const sb2 = makeTimelineSandbox('https://www.youtube.com/watch?v=abc123XYZ_0');
   const tl2 = new sb2.module.exports.CueTimeline();
   assertEq(tl2.videoKey, 'yt:abc123XYZ_0', 'YouTube watch URL keys as yt:<videoId>');
+  const key = 'avReplay3:' + tl2.videoKey;
+  const notice = 'English (auto-generated) Click ⚙ for settings';
+  const saved = {videoKey:tl2.videoKey,cues:[
+    {start:0,end:2,text:notice},
+    {start:2,end:4,text:notice + ' Welcome back.'},
+    {start:4,end:6,text:'We changed the settings.'},
+  ]};
+  sb2.chrome = {storage:{local:{getKeys:async()=>[key],get:async()=>({[key]:saved})}}};
+  await tl2.init();
+  assertEq(tl2.replay.map(c=>c.text).join('|'), 'Welcome back.|We changed the settings.', 'clean old saved cues before replay');
+  assertEq(tl2.record(notice, 7, 9), false, 'never save the player notice');
+
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -265,7 +278,105 @@ async function testFitCapAndShortAudio() {
   assertEq(seg2.audio.playbackRate, 1, 'short audio plays at 1x (no slow-down)');
 }
 
+async function testLateSegmentAndOverlapGuards() {
+  section('Late segment window clamp + double-voice guards');
+  const { TimelineScheduler } = makeSchedulerSandbox();
+  const sch = new TimelineScheduler();
+  sch.video = mockVideo(20);
+  const cap = { id: 'late', text: 'late', startTime: 3, endTime: 6, duration: 3, source: 'dom', untimed: true };
+  const seg = sch._makeSegment(cap, 'AAAA', 5.06);
+  assert(seg.targetStart >= 20, 'late segment starts at ready time');
+  assert(seg.targetEnd >= seg.targetStart, `window never inverted (${seg.targetStart}..${seg.targetEnd})`);
+  assertClose(seg.targetEnd - seg.targetStart, 5.06, 1e-6, 'late window covers the audio duration');
+
+  // Overlap guard: a ready segment inserted before a playing one must wait.
+  const sch2 = new TimelineScheduler();
+  sch2.video = mockVideo(1);
+  const capA = { id: 'a', text: 'first', startTime: 0, endTime: 4, duration: 4, source: 'dom' };
+  const capB = { id: 'b', text: 'second', startTime: 2, endTime: 6, duration: 4, source: 'dom' };
+  const a = sch2._makeSegment(capA, 'AAAA', 2);
+  const b = sch2._makeSegment(capB, 'BBBB', 2);
+  sch2.segments.push(a, b);
+  sch2.currentIndex = 0;
+  sch2._playSegment(0);
+  await Promise.resolve();
+  assertEq(a.state, 'playing', 'first segment playing');
+  const c = sch2._makeSegment({ ...capA, id: 'c', text: 'third' }, 'CCCC', 2);
+  c.targetStart = 0.5;
+  c.targetEnd = 2.5;
+  sch2.segments.unshift(c);
+  sch2.currentIndex = 0;
+  sch2.tick();
+  assertEq(c.state, 'ready', 'tick never overlaps a playing segment');
+  sch2._playSegment(0);
+  assertEq(c.state, 'ready', 'direct play also blocked while another speaks');
+
+  // Replacing the player element mid-dub must carry the attenuation.
+  const sch3 = new TimelineScheduler();
+  const v1 = mockVideo(0);
+  sch3.video = v1;
+  sch3.segments.push(sch3._makeSegment(capA, 'DDDD', 2));
+  sch3._playSegment(0);
+  await Promise.resolve();
+  assertEq(v1.volume, 0, 'original ducked while the dub plays');
+  const v2 = mockVideo(1);
+  sch3.setVideo(v2);
+  assertEq(v2.volume, 0, 'duck carried to a replacement player element');
+  assertEq(sch3._prevVolume, 1, 'user volume preserved across the element swap');
+  sch3.duck(false);
+  assertEq(v2.volume, 1, 'user volume restored when the dub stops');
+}
+
 // ─────────────────────────────────────────────────────────────
+
+async function testAdaptiveRateAndResync() {
+  section('Adaptive playback rate by lateness + bounded resync drop');
+  const { TimelineScheduler } = makeSchedulerSandbox();
+
+  // Direct mode, source speech 15s behind with the next segment starting
+  // soon: cap rises from 1.12 to 1.4 so a long dub is time-compressed
+  // instead of accumulating unbounded lateness.
+  const sch = new TimelineScheduler();
+  sch.video = mockVideo(15);
+  const cap = { id: 'late15', text: 'x', startTime: 0, endTime: 3, duration: 3, source: 'dom' };
+  const seg = sch._makeSegment(cap, 'AAAA', 12);
+  const nextSeg = sch._makeSegment({ id: 'next15', text: 'y', startTime: 17, endTime: 20, duration: 3, source: 'dom' }, 'BBBB', 2);
+  sch.segments.push(seg, nextSeg);
+  sch.currentIndex = 0;
+  sch._playSegment(0);
+  await Promise.resolve();
+  assertEq(seg.state, 'playing', 'late segment playing');
+  assertClose(seg.effectiveRate, 1.4, 0.01, 'effective rate raised to the 10-20s lateness tier cap');
+  // Occupancy uses content duration / effective rate, not the slot end.
+  const end = sch._expectedEnd(seg);
+  assertClose(end - seg.playedAtVideo, 12 / seg.effectiveRate, 0.01, 'expected end uses audio duration / rate');
+
+  // Fresh segment (no lateness) keeps the conservative 1.12 cap.
+  const sch2 = new TimelineScheduler();
+  sch2.video = mockVideo(2.7);
+  const fresh = sch2._makeSegment({ id: 'fresh', text: 'y', startTime: 3, endTime: 6, duration: 3, source: 'dom' }, 'BBBB', 10);
+  sch2.segments.push(fresh);
+  sch2.currentIndex = 0;
+  sch2._playSegment(0);
+  await Promise.resolve();
+  assert(fresh.effectiveRate <= 1.12 + 1e-9, `fresh segment rate capped at 1.12 (got ${fresh.effectiveRate})`);
+
+  // Resync: a segment >25s behind source with newer ready speech queued is
+  // dropped; the newer segment then plays instead of the whole dub staying
+  // tens of seconds late forever.
+  const sch3 = new TimelineScheduler();
+  sch3.video = mockVideo(100);
+  const stale = sch3._makeSegment({ id: 'stale', text: 'old', startTime: 0, endTime: 3, duration: 3, source: 'dom' }, 'CCCC', 2);
+  const newer = sch3._makeSegment({ id: 'newer', text: 'new', startTime: 97, endTime: 100, duration: 3, source: 'dom' }, 'DDDD', 2);
+  // Simulate both having waited in the queue: targets are in the past.
+  stale.targetStart = 50; stale.targetEnd = 52;
+  newer.targetStart = 99; newer.targetEnd = 101;
+  sch3.segments.push(stale, newer);
+  sch3.currentIndex = 0;
+  sch3.tick();
+  assertEq(stale.state, 'discarded', 'stale segment dropped for resync');
+  assertEq(newer.state, 'playing', 'newer segment plays after resync drop');
+}
 
 async function testVideoSwitch() {
   const sb = loadSyncSandbox('https://www.youtube.com/watch?v=firstVideo1');
@@ -308,6 +419,8 @@ async function testVideoSwitch() {
   testWavParser();
   await testIsochronyFit();
   await testFitCapAndShortAudio();
+  await testLateSegmentAndOverlapGuards();
+  await testAdaptiveRateAndResync();
   console.log(`\n============================================================`);
   console.log(`REPLAY SYNC TESTS: ${_pass} passed, ${_fail} failed`);
   console.log(`============================================================`);

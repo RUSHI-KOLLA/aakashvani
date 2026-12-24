@@ -138,9 +138,11 @@
     <p class="hint">Delays the picture and original audio at 1× speed. Allow up to 4 extra seconds for startup. Uses local memory and CPU. Player controls and captions follow the live source. Tight phrases can play up to 1.6× faster. Changing this restarts buffering.</p>
     <div class="section-title">Audio</div>
     <div class="slider-wrap">
-        <label>Ducking Volume <span class="slider-val" id="vol-val">10%</span></label>
-        <input type="range" id="ducking" min="0" max="30" value="10">
+        <label>Original audio <span class="slider-val" id="vol-val">0%</span></label>
+        <input type="range" id="ducking" min="0" max="30" value="0">
     </div>
+
+    <p class="hint">At 0%, only the dub plays once it starts. Raising this also brings back the original voices.</p>
 
     <div class="section-title">Advanced</div>
     <label>Cache Window (seconds)</label>

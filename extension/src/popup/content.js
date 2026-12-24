@@ -51,6 +51,7 @@
   // musical-note glyphs in caption text. Strip them so TTS never speaks them.
   const NON_SPEECH_ANNOTATION = /\[[^\]]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^\]]*\]|\([^)]*(?:music|music playing|song|singing|humming|applause|clapping|applause|cheering|cheers?|laugh\w*|laughter|chuckl\w*|giggl\w*|audience|crowd|booing|gasps?|sighs?|groans?|applause|inaudible|unintelligible|cross-?talk|background noise|silence|sound effect|sound|tone|bell|ringing|foreign|speaking foreign language|speaking in a foreign language|foreign language)[^)]*\)/gi;
   function cleanCaptionText(text) {
+    if (window.AV_cleanCaptionText) return window.AV_cleanCaptionText(text);
     return collapseWhitespace(
       (text || '')
         .replace(NON_SPEECH_ANNOTATION, ' ')
@@ -62,7 +63,7 @@
   // the whole caption must BE a UI label. Substring matching was removed —
   // it rejected ordinary speech containing "like", "about", "share", "cc",
   // "audio", "press", etc., silently deleting real dialogue from the dub.
-  const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \(auto-generated\)|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
+  const YOUTUBE_UI_STRINGS = /^(?:subtitles?|captions?|cc|auto-generated|english \((?:auto-generated)\)|english auto[-\s]generated|click for settings|settings|audio|quality|speed|theater|full screen|exit full screen|show transcript|hide transcript|autoplay|shuffle|like|dislike|share|save|download|about|press|question mark to access)$/i;
 
   function isYouTubeUI(text) {
     const t = (text || '').trim();
@@ -165,7 +166,16 @@
           const cues = Array.from(tr.activeCues)
             .filter(cue => fresh(cue, cue.text))
             .map((cue) => makeCaption(cue, source))
-            .filter((caption) => isSpokenCaption(caption.text));
+            .filter((caption) => {
+              if (/auto[-\s]?generated|click\s+for\s+settings/i.test(caption.text || '')) {
+                globalThis.AV_traceSafe?.('caption.notice', {
+                  source, raw: (caption.text || '').slice(0, 200),
+                  clean: cleanCaptionText(caption.text || '').slice(0, 200),
+                  spoken: isSpokenCaption(caption.text),
+                });
+              }
+              return isSpokenCaption(caption.text);
+            });
           if (cues.length) return cues;
         }
         idx++;
@@ -181,17 +191,33 @@
     if (segs.length) {
       const parts = [];
       for (const seg of Array.from(segs)) {
+        if (seg.closest?.('.ytp-settings-menu, .ytp-tooltip, .ytp-popup, .ytp-bezel')) continue;
         if (!fresh(seg, seg.textContent)) continue;
         const part = (seg.textContent || '').trim();
         // YouTube can briefly render the same line twice during a re-render.
         if (part && !parts.includes(part)) parts.push(part);
       }
-      const text = cleanCaptionText(parts.join(' '));
+      const raw = parts.join(' ');
+      const text = cleanCaptionText(raw);
+      if (/auto[-\s]?generated|click\s+for\s+settings/i.test(raw)) {
+        globalThis.AV_traceSafe?.('caption.notice', {
+          source: 'dom', raw: raw.slice(0, 200), clean: text.slice(0, 200),
+          spoken: isSpokenCaption(text),
+        });
+      }
       if (isSpokenCaption(text)) return [makeUntimedCaption(text, 'dom', v ? v.currentTime : null)];
     }
+    if (segs.length) return null;
     const win = player.querySelector('.ytp-caption-window-container .caption-visual-line');
     if (win && fresh(win, win.textContent)) {
-      const text = cleanCaptionText(win.textContent || '');
+      const raw = win.textContent || '';
+      const text = cleanCaptionText(raw);
+      if (/auto[-\s]?generated|click\s+for\s+settings/i.test(raw)) {
+        globalThis.AV_traceSafe?.('caption.notice', {
+          source: 'dom-line', raw: raw.slice(0, 200), clean: text.slice(0, 200),
+          spoken: isSpokenCaption(text),
+        });
+      }
       if (isSpokenCaption(text)) return [makeUntimedCaption(text, 'dom', v ? v.currentTime : null)];
     }
     return null;
@@ -354,6 +380,7 @@
     const relation = state.pendingRelation;
 
     if (!text || !isSpokenCaption(text)) {
+      globalThis.AV_traceSafe?.('caption.rejected', { source: state.source, text: (text || '').slice(0, 160) });
       state.pendingText = '';
       state.pendingRelation = '';
       state.pendingStart = null;
@@ -380,6 +407,7 @@
     //NOTE: assigned AFTER the duplicate early-return below so a dispatch that
     //gets dropped as a duplicate does not become the reference for later diffs.
     if (_recentIds.has(id)) {
+      globalThis.AV_traceSafe?.('caption.duplicate', { source: state.source, id, text: text.slice(0, 160) });
       state.pendingText = '';
       state.pendingRelation = '';
       state.pendingStart = null;
@@ -411,6 +439,10 @@
     // Phase 2: Route through revision-aware transcript pipeline (stability,
     // reconciliation, phrase segmentation). Falls back to direct enqueue if
     // the transcript controller is not available.
+    globalThis.AV_traceSafe?.('caption.dispatch', {
+      source: state.source, id, relation, text: text.slice(0, 160),
+      start: startTime, end: endTime,
+    });
     if (controller.ingestCaption) {
       controller.ingestCaption(caption);
     } else {
@@ -710,6 +742,7 @@
 
   document.addEventListener('ended', e => {
     if (e.target !== controller.video || navigating) return;
+    if (!controller._buffer) controller.scheduler?.duck?.(false);
     controller._speaker?.finishWindow();
     controller._capture?.finishWindow();
     controller.transcriptController?.utteranceAssembler?.flushAll();
@@ -767,6 +800,7 @@
   // Cleanup on page unload/refresh to clear timers and prevent leaks
   window.addEventListener('pagehide', () => {
     controller._closeBuffer?.();
+    controller.scheduler?.duck?.(false);
     controller._speaker?.stop();
     controller._speaker = null;
     controller._deactivateAsr?.('pagehide');

@@ -184,6 +184,14 @@ def _sanitize_text(text: str) -> str:
     t = re.sub(r"[\s\-–—,.!?;:'\"()\[\]{}]+$", "", t).strip()
     # Drop characters outside basic latin + Indic scripts; anything else -> space
     t = re.sub(r"[^\w\s\u0900-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F.,!?;:()'\"-]", " ", t)
+    # Split camelCase brands/acronyms so espeak pronounces them as separate
+    # words/letters instead of one mangled token: GenZ -> "Gen Z",
+    # ChatGPT -> "Chat GPT" (read as letters), iPhone -> "i Phone",
+    # APIKey -> "API Key". Indic script has no case, so this is Latin-only.
+    t = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", t)
+    t = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", t)
+    t = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", t)
+    t = re.sub(r"(?<=\d)(?=[A-Za-z])", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     if not t:
         return ""
@@ -213,14 +221,23 @@ def _synthesize_once(text, target_lang, alternate=False, target_seconds=None, vo
             raise RuntimeError("Piper TTS not loaded — checkpoint missing or load failed.")
 
         # Piper handles phonemization (espeak-ng) + VITS inference internally.
-        # Choose a modest synthesis pace from phoneme count before playback.
+        # Fit the synthesis pace to the source slot: measured natural rate is
+        # ~19 phonemes/s at length_scale 1.0 (te-IN calibration), and the
+        # effective speedup scales sub-linearly with the pace parameter
+        # (eff ≈ pace^0.8), so invert that when choosing the parameter.
+        # Cap the parameter at 1.45 (~1.3x effective) to stay intelligible;
+        # the extension's pitch-preserving playback rate absorbs the rest.
         # Preserve every word even if the translation cannot fit the window.
         if target_seconds and target_seconds > 0.4:
             from piper.config import SynthesisConfig
             units = sum(len(phrase) for phrase in voice.phonemize(cleaned))
-            pace = min(1.18, max(0.96, units / (15 * target_seconds)))
-            config = SynthesisConfig(length_scale=voice.config.length_scale / pace)
-            chunks = list(voice.synthesize(cleaned, syn_config=config))
+            needed = units / (19.0 * target_seconds)  # effective speedup required
+            if needed > 1.0:
+                pace = min(1.45, needed ** 1.25)
+                config = SynthesisConfig(length_scale=voice.config.length_scale / pace)
+                chunks = list(voice.synthesize(cleaned, syn_config=config))
+            else:
+                chunks = list(voice.synthesize(cleaned))
         else:
             chunks = list(voice.synthesize(cleaned))
         if not chunks:
@@ -236,6 +253,22 @@ def _synthesize_once(text, target_lang, alternate=False, target_seconds=None, vo
         if alternate:
             audio = np.interp(np.arange(0, audio.size, 1.11),
                               np.arange(audio.size), audio).astype("<i2")
+
+        # Trim the long leading/trailing silences Piper emits per utterance
+        # (measured 0.13-0.62s leading). Keeping them makes every fragment
+        # slower than the speech it replaces, which is a major source of
+        # unbounded dub lateness on continuous playback. Keep a small
+        # natural pad at both edges.
+        if audio.size > sr // 2:
+            peak = int(np.max(np.abs(audio))) if audio.size else 0
+            threshold = max(256, int(peak * 0.02))
+            above = np.flatnonzero(np.abs(audio) > threshold)
+            if above.size:
+                pad = int(sr * 0.06)
+                start = max(0, int(above[0]) - pad)
+                end = min(audio.size, int(above[-1]) + pad)
+                if end - start >= sr // 10:
+                    audio = audio[start:end]
         buf = io.BytesIO()
         sf.write(buf, audio, sr, subtype="PCM_16", format="WAV")
         duration = float(len(audio)) / sr
