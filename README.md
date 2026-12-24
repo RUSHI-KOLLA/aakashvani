@@ -1,6 +1,6 @@
 # AakashVani — local YouTube dubbing preview
 
-Start with English captions and Telugu or Hindi speech. Live recognition without captions is experimental. The first dub can lag by several seconds, and recognition can change factual details. See the [release review and retest](docs/LAUNCH_REVIEW.md).
+Start with English captions and Telugu or Hindi speech. Live recognition without captions is experimental. The first dub can lag by several seconds, and recognition can change factual details. See the [release review and retest](docs/LAUNCH_REVIEW.md) and the [real-playback debug report](docs/REAL_PLAYBACK_DEBUG_REPORT.md) (measured latency, sync and word-loss behaviour).
 
 ## Start on Linux
 
@@ -48,7 +48,7 @@ The **Original audio** slider starts at 0% even if you previously saved a duckin
 
 Reload the extension, refresh the video tab and choose **Picture and speech → Video buffer** before pressing Play. Use **8 seconds** with speech recognition, **4 seconds** with captions, or **12 seconds** for slower inference. Use **Off** for direct playback. This feature defaults to Off.
 
-At 1× the source keeps playing while a second player shows delayed video and original audio. The extension captures a rolling VP8/Opus stream in memory. Speech recognition uses the source and dubbing follows the delayed player. Startup may take up to four extra seconds for a cold model. After stalls the delayed player can run at 1.04× during speech and up to 1.35× between prepared turns to catch up. Playback can use up to 1.6× pitch-preserving speech correction for tightly spaced phrases. The popup reports the current buffer and average cue offset when opened.
+At 1× the source keeps playing while a second player shows delayed video and original audio. The extension captures a rolling VP8/Opus stream in memory. Speech recognition uses the source and dubbing follows the delayed player. Startup waits for the first prepared cue (models are warmed on attach, but a cold backend can take several extra seconds). After stalls the delayed player speeds up gradually — 1.06×–1.25× during lag recovery and up to 1.5× between prepared turns — and if its decoder wedges it seeks forward to resync instead of abandoning the buffer. Playback can use up to 1.6× pitch-preserving speech correction for tightly spaced phrases, and direct (unbuffered) playback raises its compression cap adaptively when it falls behind, dropping speech more than 25 s late only when newer speech is already queued so the dub resynchronises instead of drifting indefinitely. The popup reports the current buffer and average cue offset when opened.
 
 - This trades time behind live for closer alignment. It does not reduce model run time. Capture, encoding and decoding use extra browser memory and CPU and can reduce picture quality.
 - YouTube captions, controls and autoplay still follow the source. Turn autoplay off when possible to avoid cutting off the delayed tail. Seeking starts a fresh buffer. Leaving 1×, changing video or disabling buffering discards the queued picture. The extension temporarily sets the source volume to zero and routes volume and mute to the delayed player.
@@ -65,7 +65,7 @@ At 1× the source keeps playing while a second player shows delayed video and or
 
 When enabled, recognition begins at playback and yields to captions. Only audio from the video element goes to localhost. The oldest waiting phrase is dropped if two phrases are already waiting. Set `ASR_IDLE_SECONDS` to change the 120-second idle model release time or set it to 0 to keep Whisper loaded. Set `PRELOAD_TRANSLATION=1` to warm local translation at server startup.
 
-Recognition is delayed on first watch. Video is not buffered. Protected or
+Recognition is delayed on first watch. Buffering is off by default for recognition; the 8-second buffer aligns it best. Protected or
 cross-origin media may block audio capture. Replay uses recorded cue times.
 **Two voice registers** is experimental. It groups clearly different pitches
 and shifts Piper pitch for the second group. It cannot identify people or
@@ -119,12 +119,16 @@ venv/bin/python tests/test_telemetry.py
 venv/bin/python -m pytest tests/test_engine_controls.py tests/test_speech_features.py tests/test_podcast.py
 ```
 
+### Diagnostics
+
+Set `localStorage.AV_TRACE = '1'` in the YouTube tab console and reload to enable the bounded in-memory pipeline trace (`window.AV_trace.dump()` — caption dispatch/reject, commits, translation/TTS requests, scheduler and ducking events; no audio payloads or keys). It is off by default.
+
 ## 🔧 Tech Stack
 
 | Layer | Technology |
 |---|---|
 | **Extension** | Chrome MV3, Content Scripts, Offscreen Documents |
-| **Translation** | Chrome Translator API (edge) / Sarvam API (cloud) |
+| **Translation** | Chrome Translator API / local IndicTrans2 (bhashantar) / Sarvam API (cloud, BYOK) |
 | **TTS (Local)** | Piper ONNX (via piper-tts Python) |
 | **TTS (Cloud)** | Sarvam Bulbul API |
 | **ASR Fallback** | faster-whisper (local) |
@@ -137,21 +141,20 @@ venv/bin/python -m pytest tests/test_engine_controls.py tests/test_speech_featur
 
 ```
 aakashvani/
-├── backend/                 # FastAPI backend (Piper TTS, ASR)
+├── backend/                 # FastAPI backend (Piper TTS, ASR, local translation)
 │   ├── app/
-│   │   ├── routers/         # API routes (tts, asr, translate)
-│   │   └── services/        # Piper TTS, ASR, models
+│   │   ├── routers/         # API routes (piper, tts, indic_tts, asr, translate, telemetry)
+│   │   └── services/        # Piper TTS, ASR, local translation, models
 │   └── tests/               # pytest suite
 │
 ├── extension/               # Chrome MV3 Extension
 │   ├── src/
-│   │   ├── popup/           # SyncController, TranscriptController
+│   │   ├── popup/           # SyncController, TranscriptController, capture, popup UI
 │   │   ├── offscreen.js     # Chrome Translator API host
-│   │   └── content.js       # Caption capture (TextTrack + DOM)
-│   └── tests/               # Jest-like test suite
+│   │   └── manifest.json
+│   └── tests/               # Node test suite + Playwright E2E
 │
-├── .opencode/               # OpenCode config (Superpowers plugin)
-└── docs/                    # Documentation
+├── docs/                    # Documentation (incl. REAL_PLAYBACK_DEBUG_REPORT.md)
 ```
 
 ---
@@ -160,10 +163,10 @@ aakashvani/
 
 1. Fork the repo
 2. Create feature branch: `git checkout -b feature/amazing-feature`
-3. Run tests: `make test` (or run test commands above)
-3. Commit: `git commit -m 'Add amazing feature'`
-4. Push: `git push origin feature/amazing-feature`
-4. Open Pull Request
+3. Run tests: `npm run test:all` (plus the backend tests above)
+4. Commit: `git commit -m 'Add amazing feature'`
+5. Push: `git push origin feature/amazing-feature`
+6. Open Pull Request
 
 ---
 
